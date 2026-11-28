@@ -353,19 +353,22 @@ pub(crate) struct FrameReader {
     payload_len: usize,
     payload_read: usize,
     frame_ready: bool,
-    /// Whether the reader notes for each frame if its first read was ready at its first poll.
-    /// Only the packet counters use the result.
-    observe_first_read: bool,
+    /// Whether the reader counts the reads of each frame and notes if the first one was ready
+    /// at its first poll. Only the packet counters use the results.
+    observe_reads: bool,
     /// Whether the first read of the current frame was ready at its first poll. `None` before
-    /// that poll, and when `observe_first_read` is off.
+    /// that poll, and when `observe_reads` is off.
     first_read_ready: Option<bool>,
+    /// Reads of the current frame that returned bytes. Stays 0 when `observe_reads` is off.
+    reads: u64,
 }
 
 impl FrameReader {
     /// Prepares a reader that rejects frames larger than one local TUN packet
-    /// buffer. With `observe_first_read` it notes for each frame whether its first read
-    /// was ready at its first poll. See [`FrameReader::take_first_read_ready`].
-    pub(crate) fn new(max_payload_bytes: usize, observe_first_read: bool) -> Self {
+    /// buffer. With `observe_reads` it counts the reads of each frame and notes whether the
+    /// first one was ready at its first poll. See [`FrameReader::reads`] and
+    /// [`FrameReader::take_first_read_ready`].
+    pub(crate) fn new(max_payload_bytes: usize, observe_reads: bool) -> Self {
         Self {
             header: [0_u8; 4],
             header_read: 0,
@@ -374,8 +377,9 @@ impl FrameReader {
             payload_len: 0,
             payload_read: 0,
             frame_ready: false,
-            observe_first_read,
+            observe_reads,
             first_read_ready: None,
+            reads: 0,
         }
     }
 
@@ -385,6 +389,13 @@ impl FrameReader {
     /// [`FrameReader::finish_frame`].
     pub(crate) fn take_first_read_ready(&mut self) -> bool {
         self.first_read_ready.take().unwrap_or(false)
+    }
+
+    /// Returns the number of reads that the current frame has needed so far: the reads from
+    /// the socket that returned bytes of it. Returns 0 when the reader does not observe its
+    /// reads.
+    pub(crate) fn reads(&self) -> u64 {
+        self.reads
     }
 
     /// Borrows the payload from the most recently completed frame.
@@ -408,7 +419,10 @@ impl FrameReader {
         self.payload_len = 0;
         self.payload_read = 0;
         self.frame_ready = false;
-        self.first_read_ready = None;
+        if self.observe_reads {
+            self.first_read_ready = None;
+            self.reads = 0;
+        }
     }
 
     fn begin_payload(&mut self) -> io::Result<()> {
@@ -476,7 +490,7 @@ impl FrameReader {
         reader: &mut R,
     ) -> io::Result<Option<usize>> {
         if self.header_read < self.header.len() {
-            let read = if self.observe_first_read && self.header_read == 0 {
+            let read = if self.observe_reads && self.header_read == 0 {
                 // The first read of a frame. The reader notes at the first poll whether the
                 // read was ready, and keeps the answer. So the answer survives when the caller
                 // drops this future and calls again.
@@ -500,6 +514,9 @@ impl FrameReader {
                 }
                 Ok(read) => {
                     self.header_read += read;
+                    if self.observe_reads {
+                        self.reads += 1;
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -518,7 +535,11 @@ impl FrameReader {
                     "vsock shard closed while reading packet payload",
                 ));
             }
-            Ok(_read) => {}
+            Ok(_read) => {
+                if self.observe_reads {
+                    self.reads += 1;
+                }
+            }
             Err(err) => return Err(err),
         }
 

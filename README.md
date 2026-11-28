@@ -267,6 +267,7 @@ table says otherwise.
 | --- | --- |
 | `<dir>_packets` | Packets forwarded. A packet counts when the destination has accepted its last byte. With raw TUN frames, one packet can carry several TCP segments. |
 | `<dir>_bytes` | Bytes of those packets as read from the source, without the 4-byte length that `vsocktun` adds on the VSOCK stream. |
+| `<dir>_reads` | Read calls that returned bytes of those packets. Divide by `<dir>_packets`. A packet from the VSOCK stream needs at least 2 reads, one for the frame header and one for the payload, and more when the payload arrives in parts. A packet from the TUN queue needs 1, so `tun_to_vsock_reads` is equal to `tun_to_vsock_packets`. |
 | `<dir>_writes` | Write calls that those packets needed. Equal to `<dir>_packets` when the destination takes each packet in one call. A higher value means that the destination took some packets in parts, because its buffer was almost full. |
 | `<dir>_write_us` | Time from the end of the read of a packet until the destination had accepted all of it, in microseconds, added up over the packets. It includes the write calls, the wait for the destination to accept data, and the wait of the task for a worker thread. It does not include the read, or the time the packet waited in a kernel queue before the read. |
 | `<dir>_large_packets` | Packets that carry more than one segment. See `<dir>_segments`. |

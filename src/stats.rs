@@ -36,6 +36,10 @@ pub(crate) struct DirectionStats {
     packets: AtomicU64,
     /// Bytes of those packets, without the framing header.
     bytes: AtomicU64,
+    /// Read calls that those packets needed, for packets from the VSOCK stream: at least one read for the frame header
+    /// and one for the payload. Not used for packets from a TUN queue, where one read returns one packet: the report
+    /// gives the packet count as their reads.
+    reads: AtomicU64,
     /// Write calls that those packets needed. More writes than packets means that the destination accepted some packets
     /// only in parts.
     writes: AtomicU64,
@@ -58,11 +62,30 @@ pub(crate) struct DirectionStats {
     input_ready: AtomicU64,
 }
 
+/// What a forwarding loop knows about one packet that it handed over.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ForwardedPacket {
+    /// Size of the packet in bytes, without the framing header.
+    pub(crate) bytes: usize,
+    /// Segments that the packet carries. See [`segments_in_frame`].
+    pub(crate) segments: u64,
+    /// Read calls that it took to get the packet from the VSOCK stream. `None` for a packet from a TUN queue, which
+    /// always takes one read.
+    pub(crate) reads: Option<u64>,
+    /// Write calls that it took to hand the packet over.
+    pub(crate) writes: u64,
+    /// Time from the end of the read of the packet until the destination accepted all of it.
+    pub(crate) write_time: Duration,
+    /// Whether the read of the packet was ready at its first poll. See [`ready_at_first_poll`].
+    pub(crate) input_ready: bool,
+}
+
 /// The values of a [`DirectionStats`] at one moment.
 #[derive(Clone, Copy, Debug, Default)]
 struct DirectionSnapshot {
     packets: u64,
     bytes: u64,
+    reads: u64,
     writes: u64,
     write_micros: u64,
     max_packet_bytes: u64,
@@ -73,20 +96,23 @@ struct DirectionSnapshot {
 }
 
 impl DirectionStats {
-    /// Records one forwarded packet of `bytes` bytes that carries `segments` segments and took `writes` write calls and
-    /// `write_time` to hand over. `input_ready` says that the read of the packet was ready at its first poll.
-    pub(crate) fn record_packet(
-        &self,
-        bytes: usize,
-        segments: u64,
-        writes: u64,
-        write_time: Duration,
-        input_ready: bool,
-    ) {
+    /// Records one forwarded packet.
+    pub(crate) fn record_packet(&self, packet: ForwardedPacket) {
+        let ForwardedPacket {
+            bytes,
+            segments,
+            reads,
+            writes,
+            write_time,
+            input_ready,
+        } = packet;
         let bytes = bytes as u64;
         let write_nanos = u64::try_from(write_time.as_nanos()).unwrap_or(u64::MAX);
         self.packets.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(reads) = reads {
+            self.reads.fetch_add(reads, Ordering::Relaxed);
+        }
         self.writes.fetch_add(writes, Ordering::Relaxed);
         self.write_nanos.fetch_add(write_nanos, Ordering::Relaxed);
         self.max_packet_bytes.fetch_max(bytes, Ordering::Relaxed);
@@ -107,6 +133,7 @@ impl DirectionStats {
         DirectionSnapshot {
             packets: self.packets.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
+            reads: self.reads.load(Ordering::Relaxed),
             writes: self.writes.load(Ordering::Relaxed),
             write_micros: self.write_nanos.load(Ordering::Relaxed) / 1_000,
             max_packet_bytes: self.max_packet_bytes.load(Ordering::Relaxed),
@@ -393,11 +420,12 @@ impl TunnelStats {
                 drops.transmit, drops.receive
             );
         }
-        let directions: [(&str, DirectionOf); 2] = [
-            ("tun_to_vsock", |shard| &shard.tun_to_vsock),
-            ("vsock_to_tun", |shard| &shard.vsock_to_tun),
+        // The last value says that the direction reads from a TUN queue, where the reads are the packets.
+        let directions: [(&str, DirectionOf, bool); 2] = [
+            ("tun_to_vsock", |shard| &shard.tun_to_vsock, true),
+            ("vsock_to_tun", |shard| &shard.vsock_to_tun, false),
         ];
-        for (name, direction) in directions {
+        for (name, direction, one_read_for_each_packet) in directions {
             let shards: Vec<DirectionSnapshot> = self
                 .shards
                 .iter()
@@ -410,11 +438,16 @@ impl TunnelStats {
             };
             let _ = write!(
                 line,
-                " {name}_packets={} {name}_bytes={} {name}_writes={} {name}_write_us={} \
+                " {name}_packets={} {name}_bytes={} {name}_reads={} {name}_writes={} {name}_write_us={} \
                  {name}_large_packets={} {name}_segments={} \
                  {name}_max_packet_bytes={} {name}_write_max_us={} {name}_input_ready={}",
                 sum(|shard| shard.packets),
                 sum(|shard| shard.bytes),
+                if one_read_for_each_packet {
+                    sum(|shard| shard.packets)
+                } else {
+                    sum(|shard| shard.reads)
+                },
                 sum(|shard| shard.writes),
                 sum(|shard| shard.write_micros),
                 sum(|shard| shard.large_packets),
@@ -482,18 +515,38 @@ mod tests {
         stats.record_connect_failure();
         let micros = Duration::from_micros;
         let shard = |index| stats.shard(index).expect("packets are counted");
-        shard(0)
-            .tun_to_vsock
-            .record_packet(1_000, 1, 1, micros(40), false);
-        shard(1)
-            .tun_to_vsock
-            .record_packet(60_000, 44, 3, micros(900), true);
-        shard(1)
-            .tun_to_vsock
-            .record_packet(500, 1, 1, micros(10), true);
-        shard(1)
-            .vsock_to_tun
-            .record_packet(1_500, 1, 1, micros(7), false);
+        shard(0).tun_to_vsock.record_packet(ForwardedPacket {
+            bytes: 1_000,
+            segments: 1,
+            reads: None,
+            writes: 1,
+            write_time: micros(40),
+            input_ready: false,
+        });
+        shard(1).tun_to_vsock.record_packet(ForwardedPacket {
+            bytes: 60_000,
+            segments: 44,
+            reads: None,
+            writes: 3,
+            write_time: micros(900),
+            input_ready: true,
+        });
+        shard(1).tun_to_vsock.record_packet(ForwardedPacket {
+            bytes: 500,
+            segments: 1,
+            reads: None,
+            writes: 1,
+            write_time: micros(10),
+            input_ready: true,
+        });
+        shard(1).vsock_to_tun.record_packet(ForwardedPacket {
+            bytes: 1_500,
+            segments: 1,
+            reads: Some(2),
+            writes: 1,
+            write_time: micros(7),
+            input_ready: false,
+        });
 
         assert_eq!(
             stats.render(
@@ -507,13 +560,13 @@ mod tests {
             ),
             "VSOCKTUN_STATS_V1 role=enclave t_ms=1700000000000 shards=2 sessions=2 \
              session_errors=1 connect_failures=3 cpu_user_ms=1230 cpu_system_ms=4560 tun_tx_dropped=12 tun_rx_dropped=3 \
-             tun_to_vsock_packets=3 tun_to_vsock_bytes=61500 tun_to_vsock_writes=5 \
+             tun_to_vsock_packets=3 tun_to_vsock_bytes=61500 tun_to_vsock_reads=3 tun_to_vsock_writes=5 \
              tun_to_vsock_write_us=950 tun_to_vsock_large_packets=1 tun_to_vsock_segments=46 \
              tun_to_vsock_max_packet_bytes=60000 tun_to_vsock_write_max_us=900 \
              tun_to_vsock_input_ready=2 \
              tun_to_vsock_packets_shard0=1 tun_to_vsock_write_us_shard0=40 \
              tun_to_vsock_packets_shard1=2 tun_to_vsock_write_us_shard1=910 \
-             vsock_to_tun_packets=1 vsock_to_tun_bytes=1500 vsock_to_tun_writes=1 \
+             vsock_to_tun_packets=1 vsock_to_tun_bytes=1500 vsock_to_tun_reads=2 vsock_to_tun_writes=1 \
              vsock_to_tun_write_us=7 vsock_to_tun_large_packets=0 vsock_to_tun_segments=1 \
              vsock_to_tun_max_packet_bytes=1500 vsock_to_tun_write_max_us=7 \
              vsock_to_tun_input_ready=0 \
@@ -526,16 +579,26 @@ mod tests {
     fn longest_write_covers_one_report_interval_and_totals_do_not() {
         let stats = TunnelStats::new(1, true);
         let shard = stats.shard(0).expect("packets are counted");
-        shard
-            .tun_to_vsock
-            .record_packet(100, 1, 1, Duration::from_micros(800), false);
+        shard.tun_to_vsock.record_packet(ForwardedPacket {
+            bytes: 100,
+            segments: 1,
+            reads: None,
+            writes: 1,
+            write_time: Duration::from_micros(800),
+            input_ready: false,
+        });
         let first = stats.render("parent", 0, None, None);
         assert!(first.contains(" tun_to_vsock_write_max_us=800 "));
         assert!(!first.contains("cpu_user_ms"));
 
-        shard
-            .tun_to_vsock
-            .record_packet(100, 1, 1, Duration::from_micros(30), false);
+        shard.tun_to_vsock.record_packet(ForwardedPacket {
+            bytes: 100,
+            segments: 1,
+            reads: None,
+            writes: 1,
+            write_time: Duration::from_micros(30),
+            input_ready: false,
+        });
         let second = stats.render("parent", 0, None, None);
         assert!(second.contains(" tun_to_vsock_write_max_us=30 "));
         assert!(second.contains(" tun_to_vsock_write_us=830 "));
@@ -552,9 +615,14 @@ mod tests {
         let stats = TunnelStats::new(1, true);
         let shard = stats.shard(0).expect("packets are counted");
         for _ in 0..1_000 {
-            shard
-                .tun_to_vsock
-                .record_packet(100, 1, 1, Duration::from_nanos(1_900), false);
+            shard.tun_to_vsock.record_packet(ForwardedPacket {
+                bytes: 100,
+                segments: 1,
+                reads: None,
+                writes: 1,
+                write_time: Duration::from_nanos(1_900),
+                input_ready: false,
+            });
         }
         let line = stats.render("parent", 0, None, None);
         assert!(line.contains(" tun_to_vsock_write_us=1900 "), "{line}");
