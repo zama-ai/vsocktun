@@ -26,6 +26,26 @@ use tun_rs::VIRTIO_NET_HDR_LEN;
 /// user space). So the CPU time of the process has a resolution of 10 ms.
 const MILLIS_PER_CPU_TICK: u64 = 10;
 
+/// A line that describes one slow write starts with this. The number is the version of the line format.
+pub(crate) const STALL_LINE_PREFIX: &str = "VSOCKTUN_STALL_V1";
+
+/// Write times from which a packet counts as slow, in nanoseconds: 1 ms, 5 ms and 20 ms. A packet that reaches a
+/// limit also counts for the lower limits.
+const SLOW_WRITE_NANOS: [u64; 3] = [1_000_000, 5_000_000, 20_000_000];
+
+/// Write time from which a packet gets a line of its own in the log. See [`log_stall`].
+const STALL_NANOS: u64 = SLOW_WRITE_NANOS[2];
+
+/// Largest number of stall lines between two reports. A stall of the whole process shows on every shard at the
+/// same moment, and a few lines for each report show that.
+const STALL_LINES_PER_REPORT: u64 = 16;
+
+/// Stall lines that the process can still log before the next report.
+static STALL_LINES_LEFT: AtomicU64 = AtomicU64::new(STALL_LINES_PER_REPORT);
+
+/// Longest delay of the runtime since the previous report, in nanoseconds. See [`measure_scheduler_lag`].
+static SCHEDULER_LAG_MAX_NANOS: AtomicU64 = AtomicU64::new(0);
+
 /// Stats line are prefixed with this. The number is the version of the line format.
 pub(crate) const STATS_LINE_PREFIX: &str = "VSOCKTUN_STATS_V1";
 
@@ -54,6 +74,11 @@ pub(crate) struct DirectionStats {
     /// Segments that the packets carry: the number of packets that the same data needs on the wire. Equal to `packets`
     /// when no packet is large.
     segments: AtomicU64,
+    /// The part of `write_nanos` that passed inside the write calls. The rest is time in which the loop waited: for
+    /// the destination to become writable, or for the runtime to run the task again.
+    write_call_nanos: AtomicU64,
+    /// Packets whose write time reached each limit of [`SLOW_WRITE_NANOS`].
+    slow_writes: [AtomicU64; 3],
     /// Longest write time of one packet since the previous [`Self::snapshot`], in nanoseconds. Not a running total.
     longest_write_nanos: AtomicU64,
     /// Packets whose read was ready at its first poll: data of the packet was already waiting. See
@@ -77,6 +102,8 @@ pub(crate) struct ForwardedPacket {
     pub(crate) writes: u64,
     /// Time from the end of the read of the packet until the destination accepted all of it.
     pub(crate) write_time: Duration,
+    /// The part of `write_time` that passed inside the write calls. See [`time_in_polls`].
+    pub(crate) write_call_time: Duration,
     /// Whether the read of the packet was ready at its first poll. See [`ready_at_first_poll`].
     pub(crate) input_ready: bool,
 }
@@ -92,6 +119,8 @@ struct DirectionSnapshot {
     max_packet_bytes: u64,
     large_packets: u64,
     segments: u64,
+    write_call_micros: u64,
+    slow_writes: [u64; 3],
     longest_write_micros: u64,
     input_ready: u64,
 }
@@ -105,6 +134,7 @@ impl DirectionStats {
             reads,
             writes,
             write_time,
+            write_call_time,
             input_ready,
         } = packet;
         let bytes = bytes as u64;
@@ -116,6 +146,15 @@ impl DirectionStats {
         }
         self.writes.fetch_add(writes, Ordering::Relaxed);
         self.write_nanos.fetch_add(write_nanos, Ordering::Relaxed);
+        self.write_call_nanos.fetch_add(
+            u64::try_from(write_call_time.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        for (limit, count) in SLOW_WRITE_NANOS.iter().zip(&self.slow_writes) {
+            if write_nanos >= *limit {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.max_packet_bytes.fetch_max(bytes, Ordering::Relaxed);
         if segments > 1 {
             self.large_packets.fetch_add(1, Ordering::Relaxed);
@@ -139,6 +178,8 @@ impl DirectionStats {
             write_micros: self.write_nanos.load(Ordering::Relaxed) / 1_000,
             max_packet_bytes: self.max_packet_bytes.load(Ordering::Relaxed),
             large_packets: self.large_packets.load(Ordering::Relaxed),
+            write_call_micros: self.write_call_nanos.load(Ordering::Relaxed) / 1_000,
+            slow_writes: [0, 1, 2].map(|index| self.slow_writes[index].load(Ordering::Relaxed)),
             segments: self.segments.load(Ordering::Relaxed),
             longest_write_micros: self.longest_write_nanos.swap(0, Ordering::Relaxed) / 1_000,
             input_ready: self.input_ready.load(Ordering::Relaxed),
@@ -165,6 +206,78 @@ pub(crate) async fn ready_at_first_poll<F: Future>(observe: bool, future: F) -> 
     })
     .await;
     (output, ready_at_first_poll.unwrap_or(false))
+}
+
+/// Waits for `future`. With `observe` it also returns the time that passed inside the polls of the future;
+/// without it the time is zero and the future is awaited directly.
+///
+/// For a write, the time inside the polls is the time of the write calls themselves. The rest of the time until
+/// the write is done is waiting: for the destination to become writable, or for the runtime to run the task
+/// again. The cost is two clock reads for each poll.
+pub(crate) async fn time_in_polls<F: Future>(observe: bool, future: F) -> (F::Output, Duration) {
+    if !observe {
+        return (future.await, Duration::ZERO);
+    }
+    let mut future = pin!(future);
+    let mut in_polls = Duration::ZERO;
+    let output = poll_fn(|context| {
+        let started = std::time::Instant::now();
+        let poll = future.as_mut().poll(context);
+        in_polls += started.elapsed();
+        poll
+    })
+    .await;
+    (output, in_polls)
+}
+
+/// Logs one line for a packet whose write took [`STALL_NANOS`] or more, at the `info` level, for at most
+/// [`STALL_LINES_PER_REPORT`] packets between two reports. The line starts with [`STALL_LINE_PREFIX`] and gives the
+/// wall clock at the end of the write, so that a reader can match stalls of the two sides of a tunnel, of several
+/// shards, and of other logs.
+pub(crate) fn log_stall(role: &str, direction: &str, shard: usize, packet: &ForwardedPacket) {
+    if packet.write_time.as_nanos() < u128::from(STALL_NANOS) {
+        return;
+    }
+    let got_a_line = STALL_LINES_LEFT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok();
+    if !got_a_line {
+        return;
+    }
+    let unix_millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since_epoch| since_epoch.as_millis())
+        .unwrap_or(0);
+    tracing::info!(
+        "{STALL_LINE_PREFIX} role={role} t_ms={unix_millis} dir={direction} shard={shard} \
+         write_us={} write_call_us={} writes={} bytes={}",
+        packet.write_time.as_micros(),
+        packet.write_call_time.as_micros(),
+        packet.writes,
+        packet.bytes,
+    );
+}
+
+/// Measures how late the runtime runs a task that asks to sleep for one millisecond, and keeps the longest
+/// delay for the next report. Runs until it is dropped.
+///
+/// A long delay means that no thread of the runtime was free to run a task at that time: all of them were inside
+/// a call that did not return, or the kernel did not run them. Then every shard stalls at once, whatever its
+/// socket and its TUN queue do. The timer of the runtime has a resolution of one millisecond, so delays below
+/// that say nothing.
+pub(crate) async fn measure_scheduler_lag() {
+    const SLEEP: Duration = Duration::from_millis(1);
+    loop {
+        let started = std::time::Instant::now();
+        tokio::time::sleep(SLEEP).await;
+        let lag = started.elapsed().saturating_sub(SLEEP);
+        SCHEDULER_LAG_MAX_NANOS.fetch_max(
+            u64::try_from(lag.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// Packets that a network device dropped, since it was created.
@@ -401,6 +514,7 @@ impl TunnelStats {
         unix_millis: u128,
         process_cpu_millis: Option<(u64, u64)>,
         tun_drops: Option<DeviceDrops>,
+        scheduler_lag_micros: Option<u64>,
     ) -> String {
         let mut line = format!(
             "{STATS_LINE_PREFIX} role={role} t_ms={unix_millis} shards={} sessions={} \
@@ -422,6 +536,9 @@ impl TunnelStats {
             );
         }
         // The last value says that the direction reads from a TUN queue, where the reads are the packets.
+        if let Some(lag) = scheduler_lag_micros {
+            let _ = write!(line, " sched_lag_max_us={lag}");
+        }
         let directions: [(&str, DirectionOf, bool); 2] = [
             ("tun_to_vsock", |shard| &shard.tun_to_vsock, true),
             ("vsock_to_tun", |shard| &shard.vsock_to_tun, false),
@@ -441,7 +558,8 @@ impl TunnelStats {
                 line,
                 " {name}_packets={} {name}_bytes={} {name}_reads={} {name}_writes={} {name}_write_us={} \
                  {name}_large_packets={} {name}_segments={} \
-                 {name}_max_packet_bytes={} {name}_write_max_us={} {name}_input_ready={}",
+                 {name}_max_packet_bytes={} {name}_write_max_us={} {name}_input_ready={} \
+                 {name}_write_call_us={} {name}_slow_1ms={} {name}_slow_5ms={} {name}_slow_20ms={}",
                 sum(|shard| shard.packets),
                 sum(|shard| shard.bytes),
                 if one_read_for_each_packet {
@@ -456,6 +574,10 @@ impl TunnelStats {
                 max(|shard| shard.max_packet_bytes),
                 max(|shard| shard.longest_write_micros),
                 sum(|shard| shard.input_ready),
+                sum(|shard| shard.write_call_micros),
+                sum(|shard| shard.slow_writes[0]),
+                sum(|shard| shard.slow_writes[1]),
+                sum(|shard| shard.slow_writes[2]),
             );
             for (index, shard) in shards.iter().enumerate() {
                 let _ = write!(
@@ -489,15 +611,18 @@ pub(crate) async fn report(
             .duration_since(UNIX_EPOCH)
             .map(|since_epoch| since_epoch.as_millis())
             .unwrap_or(0);
+        let scheduler_lag_micros = SCHEDULER_LAG_MAX_NANOS.swap(0, Ordering::Relaxed) / 1_000;
         tracing::info!(
             "{}",
             stats.render(
                 role,
                 unix_millis,
                 process_cpu_millis(),
-                device_drops(&tun_name)
+                device_drops(&tun_name),
+                Some(scheduler_lag_micros),
             )
         );
+        STALL_LINES_LEFT.store(STALL_LINES_PER_REPORT, Ordering::Relaxed);
     }
 }
 
@@ -522,6 +647,7 @@ mod tests {
             reads: None,
             writes: 1,
             write_time: micros(40),
+            write_call_time: Duration::ZERO,
             input_ready: false,
         });
         shard(1).tun_to_vsock.record_packet(ForwardedPacket {
@@ -530,6 +656,7 @@ mod tests {
             reads: None,
             writes: 3,
             write_time: micros(900),
+            write_call_time: Duration::ZERO,
             input_ready: true,
         });
         shard(1).tun_to_vsock.record_packet(ForwardedPacket {
@@ -538,6 +665,7 @@ mod tests {
             reads: None,
             writes: 1,
             write_time: micros(10),
+            write_call_time: Duration::ZERO,
             input_ready: true,
         });
         shard(1).vsock_to_tun.record_packet(ForwardedPacket {
@@ -546,6 +674,7 @@ mod tests {
             reads: Some(2),
             writes: 1,
             write_time: micros(7),
+            write_call_time: Duration::ZERO,
             input_ready: false,
         });
 
@@ -557,20 +686,23 @@ mod tests {
                 Some(DeviceDrops {
                     transmit: 12,
                     receive: 3
-                })
+                }),
+                Some(250),
             ),
             "VSOCKTUN_STATS_V1 role=enclave t_ms=1700000000000 shards=2 sessions=2 \
-             session_errors=1 connect_failures=3 cpu_user_ms=1230 cpu_system_ms=4560 tun_tx_dropped=12 tun_rx_dropped=3 \
+             session_errors=1 connect_failures=3 cpu_user_ms=1230 cpu_system_ms=4560 tun_tx_dropped=12 tun_rx_dropped=3 sched_lag_max_us=250 \
              tun_to_vsock_packets=3 tun_to_vsock_bytes=61500 tun_to_vsock_reads=3 tun_to_vsock_writes=5 \
              tun_to_vsock_write_us=950 tun_to_vsock_large_packets=1 tun_to_vsock_segments=46 \
              tun_to_vsock_max_packet_bytes=60000 tun_to_vsock_write_max_us=900 \
-             tun_to_vsock_input_ready=2 \
+             tun_to_vsock_input_ready=2 tun_to_vsock_write_call_us=0 tun_to_vsock_slow_1ms=0 \
+             tun_to_vsock_slow_5ms=0 tun_to_vsock_slow_20ms=0 \
              tun_to_vsock_packets_shard0=1 tun_to_vsock_write_us_shard0=40 \
              tun_to_vsock_packets_shard1=2 tun_to_vsock_write_us_shard1=910 \
              vsock_to_tun_packets=1 vsock_to_tun_bytes=1500 vsock_to_tun_reads=2 vsock_to_tun_writes=1 \
              vsock_to_tun_write_us=7 vsock_to_tun_large_packets=0 vsock_to_tun_segments=1 \
              vsock_to_tun_max_packet_bytes=1500 vsock_to_tun_write_max_us=7 \
-             vsock_to_tun_input_ready=0 \
+             vsock_to_tun_input_ready=0 vsock_to_tun_write_call_us=0 vsock_to_tun_slow_1ms=0 \
+             vsock_to_tun_slow_5ms=0 vsock_to_tun_slow_20ms=0 \
              vsock_to_tun_packets_shard0=0 vsock_to_tun_write_us_shard0=0 \
              vsock_to_tun_packets_shard1=1 vsock_to_tun_write_us_shard1=7"
         );
@@ -586,9 +718,10 @@ mod tests {
             reads: None,
             writes: 1,
             write_time: Duration::from_micros(800),
+            write_call_time: Duration::ZERO,
             input_ready: false,
         });
-        let first = stats.render("parent", 0, None, None);
+        let first = stats.render("parent", 0, None, None, None);
         assert!(first.contains(" tun_to_vsock_write_max_us=800 "));
         assert!(!first.contains("cpu_user_ms"));
 
@@ -598,15 +731,16 @@ mod tests {
             reads: None,
             writes: 1,
             write_time: Duration::from_micros(30),
+            write_call_time: Duration::ZERO,
             input_ready: false,
         });
-        let second = stats.render("parent", 0, None, None);
+        let second = stats.render("parent", 0, None, None, None);
         assert!(second.contains(" tun_to_vsock_write_max_us=30 "));
         assert!(second.contains(" tun_to_vsock_write_us=830 "));
 
         assert!(
             stats
-                .render("parent", 0, None, None)
+                .render("parent", 0, None, None, None)
                 .contains(" tun_to_vsock_write_max_us=0 ")
         );
     }
@@ -622,10 +756,11 @@ mod tests {
                 reads: None,
                 writes: 1,
                 write_time: Duration::from_nanos(1_900),
+                write_call_time: Duration::ZERO,
                 input_ready: false,
             });
         }
-        let line = stats.render("parent", 0, None, None);
+        let line = stats.render("parent", 0, None, None, None);
         assert!(line.contains(" tun_to_vsock_write_us=1900 "), "{line}");
         assert!(
             line.contains(" tun_to_vsock_write_us_shard0=1900"),
@@ -639,7 +774,7 @@ mod tests {
         let stats = TunnelStats::new(2, false);
         assert!(stats.shard(0).is_none());
         stats.record_session();
-        let line = stats.render("parent", 0, None, None);
+        let line = stats.render("parent", 0, None, None, None);
         assert!(line.contains(" sessions=1 "), "{line}");
         assert!(line.contains(" tun_to_vsock_packets=0 "), "{line}");
     }
@@ -711,6 +846,57 @@ mod tests {
         udp[0] = 0x45;
         udp[9] = 17;
         assert_eq!(ipv4_header_bytes(&udp), Some(28));
+    }
+
+    #[test]
+    fn slow_writes_count_for_each_limit_that_they_reach() {
+        let stats = TunnelStats::new(1, true);
+        let shard = stats.shard(0).expect("packets are counted");
+        for (write_millis, call_micros) in [(0, 0), (1, 300), (7, 40), (30, 29_000)] {
+            shard.vsock_to_tun.record_packet(ForwardedPacket {
+                bytes: 100,
+                segments: 1,
+                reads: Some(1),
+                writes: 1,
+                write_time: Duration::from_millis(write_millis),
+                write_call_time: Duration::from_micros(call_micros),
+                input_ready: false,
+            });
+        }
+        let line = stats.render("parent", 0, None, None, None);
+        assert!(line.contains(" vsock_to_tun_slow_1ms=3 "), "{line}");
+        assert!(line.contains(" vsock_to_tun_slow_5ms=2 "), "{line}");
+        assert!(line.contains(" vsock_to_tun_slow_20ms=1"), "{line}");
+        assert!(
+            line.contains(" vsock_to_tun_write_call_us=29340 "),
+            "{line}"
+        );
+        assert!(!line.contains("sched_lag_max_us"), "{line}");
+    }
+
+    #[test]
+    fn time_in_polls_leaves_out_the_waiting() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime should build");
+        runtime.block_on(async {
+            // The future waits 30 ms and does almost no work in its polls.
+            let (output, in_polls) = time_in_polls(true, async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                5
+            })
+            .await;
+            assert_eq!(output, 5);
+            assert!(in_polls < Duration::from_millis(10), "{in_polls:?}");
+            // Work inside a poll counts.
+            let (_output, in_polls) = time_in_polls(true, async {
+                std::thread::sleep(Duration::from_millis(15));
+            })
+            .await;
+            assert!(in_polls >= Duration::from_millis(15), "{in_polls:?}");
+            assert_eq!(time_in_polls(false, async { 6 }).await, (6, Duration::ZERO));
+        });
     }
 
     #[test]

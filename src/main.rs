@@ -153,8 +153,9 @@ struct StatsArgs {
     stats_interval_ms: u64,
 }
 
-/// Stops the stats reports when dropped, so that they end with the tunnel.
-struct StatsReporter(Option<tokio::task::JoinHandle<()>>);
+/// Stops the stats reports and the measurement of the scheduler lag when dropped, so that
+/// they end with the tunnel.
+struct StatsReporter(Vec<tokio::task::JoinHandle<()>>);
 
 impl StatsReporter {
     /// Starts the reports of `stats` if `args` ask for them, and then also logs the queue
@@ -166,22 +167,20 @@ impl StatsReporter {
         args: StatsArgs,
     ) -> Self {
         if args.stats_interval_ms == 0 {
-            return Self(None);
+            return Self(Vec::new());
         }
         stats::log_tun_settings(role, tun_name);
         let interval = Duration::from_millis(args.stats_interval_ms);
-        Self(Some(tokio::spawn(stats::report(
-            stats,
-            role,
-            tun_name.to_owned(),
-            interval,
-        ))))
+        Self(vec![
+            tokio::spawn(stats::report(stats, role, tun_name.to_owned(), interval)),
+            tokio::spawn(stats::measure_scheduler_lag()),
+        ])
     }
 }
 
 impl Drop for StatsReporter {
     fn drop(&mut self) {
-        if let Some(task) = &self.0 {
+        for task in &self.0 {
             task.abort();
         }
     }
@@ -784,25 +783,38 @@ async fn forward_socket_to_tun(
             let mut pending_tun_write = PendingSliceWrite::new(packet);
             // The clock is read only for the counters.
             let write_started = shard_log.stats.map(|_| Instant::now());
+            let mut write_call_time = Duration::ZERO;
             let mut writes = 0;
             loop {
-                let finished = write_to_tun(&mut pending_tun_write, tun_queue)
-                    .await
-                    .with_context(|| {
-                        format!("failed to inject packet into TUN queue {}", shard_log.shard)
-                    })?;
+                let (written, call_time) = stats::time_in_polls(
+                    shard_log.stats.is_some(),
+                    write_to_tun(&mut pending_tun_write, tun_queue),
+                )
+                .await;
+                let finished = written.with_context(|| {
+                    format!("failed to inject packet into TUN queue {}", shard_log.shard)
+                })?;
+                write_call_time += call_time;
                 writes += 1;
 
                 if finished {
                     if let (Some(stats), Some(write_started)) = (shard_log.stats, write_started) {
-                        stats.vsock_to_tun.record_packet(ForwardedPacket {
+                        let forwarded = ForwardedPacket {
                             bytes: packet_len,
                             segments: stats::segments_in_frame(packet, raw_tun_frames),
                             reads: Some(reads),
                             writes,
                             write_time: write_started.elapsed(),
+                            write_call_time,
                             input_ready,
-                        });
+                        };
+                        stats.vsock_to_tun.record_packet(forwarded);
+                        stats::log_stall(
+                            shard_log.role,
+                            "vsock_to_tun",
+                            shard_log.shard,
+                            &forwarded,
+                        );
                     }
                     shard_log.trace(format_args!("forwarded {packet_len} bytes vsock->tun"));
                     #[cfg(test)]
@@ -856,30 +868,37 @@ async fn forward_tun_to_socket(
         let packet = &pending_socket_write.bytes()[FRAME_HEADER_BYTES..];
         // The clock is read only for the counters.
         let write_started = shard_log.stats.map(|_| Instant::now());
+        let mut write_call_time = Duration::ZERO;
         let mut writes = 0;
         loop {
-            let finished = pending_socket_write
-                .write_to_async(&mut socket_writer)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to forward packet on VSOCK shard {}",
-                        shard_log.shard
-                    )
-                })?;
+            let (written, call_time) = stats::time_in_polls(
+                shard_log.stats.is_some(),
+                pending_socket_write.write_to_async(&mut socket_writer),
+            )
+            .await;
+            let finished = written.with_context(|| {
+                format!(
+                    "failed to forward packet on VSOCK shard {}",
+                    shard_log.shard
+                )
+            })?;
+            write_call_time += call_time;
             writes += 1;
 
             if finished {
                 if let (Some(stats), Some(write_started)) = (shard_log.stats, write_started) {
-                    stats.tun_to_vsock.record_packet(ForwardedPacket {
+                    let forwarded = ForwardedPacket {
                         bytes: packet_len,
                         segments: stats::segments_in_frame(packet, raw_tun_frames),
                         // A read from a TUN queue returns one whole packet.
                         reads: None,
                         writes,
                         write_time: write_started.elapsed(),
+                        write_call_time,
                         input_ready,
-                    });
+                    };
+                    stats.tun_to_vsock.record_packet(forwarded);
+                    stats::log_stall(shard_log.role, "tun_to_vsock", shard_log.shard, &forwarded);
                 }
                 shard_log.trace(format_args!("forwarded {packet_len} bytes tun->vsock"));
                 #[cfg(test)]

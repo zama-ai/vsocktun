@@ -239,6 +239,18 @@ number of queues (`tx_queues`) and the queueing discipline that the kernel
 gives a new device (`default_qdisc`). A value that cannot be read, for example
 in a network namespace without its own `/sys`, appears as `unknown`.
 
+With the option each side also logs a line with the marker `VSOCKTUN_STALL_V1`
+for a packet whose time reached 20 ms, for at most 16 packets between two stats
+lines:
+
+```
+ INFO VSOCKTUN_STALL_V1 role=parent t_ms=1700000000123 dir=tun_to_vsock shard=7 write_us=31250 write_call_us=40 writes=2 bytes=65222
+```
+
+`t_ms` is the wall clock at the end of the write. Stalls of several shards, or of
+both sides, at the same `t_ms` point to one cause for all of them. `write_us`
+and `write_call_us` have the meaning of the counters with these names.
+
 All values are running totals since the process started, unless the table says
 otherwise. They continue when the tunnel reconnects. To get a rate, subtract
 the values of two lines and divide by the difference of their `t_ms`.
@@ -256,6 +268,7 @@ Values for the process:
 | `cpu_user_ms`, `cpu_system_ms` | CPU time of the `vsocktun` process in user mode and in the kernel, from `/proc/self/stat`. Absent where that file does not exist. |
 | `tun_tx_dropped` | Transmit drops of the TUN interface since it was created, from `/proc/net/dev`: packets that the kernel dropped on the way to `vsocktun`. Linux counts several causes in this one number. A full queue of the device, which means that `vsocktun` did not read fast enough, is one of them. The others are a queue with no reader attached, a filter that rejects the packet, and a failed allocation. Left out when `/proc/net/dev` cannot be read. |
 | `tun_rx_dropped` | Packets that `vsocktun` wrote to the TUN device and that the kernel dropped, since the device was created. |
+| `sched_lag_max_us` | Longest delay of the runtime **since the previous line**, in microseconds: how late it ran a task that asked to sleep for 1 ms. A long delay means that no thread of the runtime was free at that time, so every shard stalled at once. Values below about 1,000 say nothing, because the timer has a resolution of 1 ms. Not a running total. |
 
 Values for each direction. `<dir>` is `tun_to_vsock` (read from the TUN queue,
 written to the VSOCK stream) or `vsock_to_tun` (the reverse). In the enclave,
@@ -275,6 +288,8 @@ table says otherwise.
 | `<dir>_max_packet_bytes` | Size of the largest packet since the process started. Maximum over the shards. Not a sum. |
 | `<dir>_write_max_us` | Longest time of one packet, measured like `<dir>_write_us`, **since the previous line**. Maximum over the shards. Not a running total. |
 | `<dir>_input_ready` | Packets whose read was ready the first time `vsocktun` polled it: data of the packet was already waiting. For `vsock_to_tun` a packet counts when bytes of it were already in the receive buffer of `vsocktun` at the moment the previous packet was done. If the buffer was empty, the first read for the packet decides. Divide by `<dir>_packets` for the share of the forwarded packets. The share can be too low, because `vsocktun` learns of waiting data a moment late. A high share alone does not show a backlog or an overload: when 100 packets arrive together once a second, 99 of them are ready, and the tunnel is idle most of the time. Read it together with the packet rate and the write times. |
+| `<dir>_write_call_us` | The part of `<dir>_write_us` that passed inside the write calls, in microseconds. The rest is waiting: for the destination to become writable, or for the runtime to run the task again. A write into the TUN queue is almost all call time, because the kernel does its work for the packet inside the call. A write into the VSOCK stream that waits for credit is mostly waiting. |
+| `<dir>_slow_1ms`, `<dir>_slow_5ms`, `<dir>_slow_20ms` | Packets whose time, measured like `<dir>_write_us`, reached 1 ms, 5 ms and 20 ms. A packet that reaches a limit also counts for the lower limits. |
 | `<dir>_packets_shard<i>` | `<dir>_packets` of shard `i` alone. |
 | `<dir>_write_us_shard<i>` | `<dir>_write_us` of shard `i` alone. |
 
