@@ -14,6 +14,8 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tun_rs::VIRTIO_NET_HDR_LEN;
@@ -50,6 +52,10 @@ pub(crate) struct DirectionStats {
     segments: AtomicU64,
     /// Longest write time of one packet since the previous [`Self::snapshot`], in nanoseconds. Not a running total.
     longest_write_nanos: AtomicU64,
+    /// Packets whose read was ready at its first poll: data of the packet was already waiting. See
+    /// [`ready_at_first_poll`]. From the VSOCK stream this is the first read of the frame. A high share alone does
+    /// not show a backlog: packets that arrive in a burst are all ready after the first one, also on an idle tunnel.
+    input_ready: AtomicU64,
 }
 
 /// The values of a [`DirectionStats`] at one moment.
@@ -63,17 +69,19 @@ struct DirectionSnapshot {
     large_packets: u64,
     segments: u64,
     longest_write_micros: u64,
+    input_ready: u64,
 }
 
 impl DirectionStats {
     /// Records one forwarded packet of `bytes` bytes that carries `segments` segments and took `writes` write calls and
-    /// `write_time` to hand over.
+    /// `write_time` to hand over. `input_ready` says that the read of the packet was ready at its first poll.
     pub(crate) fn record_packet(
         &self,
         bytes: usize,
         segments: u64,
         writes: u64,
         write_time: Duration,
+        input_ready: bool,
     ) {
         let bytes = bytes as u64;
         let write_nanos = u64::try_from(write_time.as_nanos()).unwrap_or(u64::MAX);
@@ -88,6 +96,9 @@ impl DirectionStats {
         self.segments.fetch_add(segments, Ordering::Relaxed);
         self.longest_write_nanos
             .fetch_max(write_nanos, Ordering::Relaxed);
+        if input_ready {
+            self.input_ready.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Reads each counter once, and starts the next interval of the longest write time. A report takes its sums and
@@ -102,8 +113,93 @@ impl DirectionStats {
             large_packets: self.large_packets.load(Ordering::Relaxed),
             segments: self.segments.load(Ordering::Relaxed),
             longest_write_micros: self.longest_write_nanos.swap(0, Ordering::Relaxed) / 1_000,
+            input_ready: self.input_ready.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Waits for `future`. With `observe` it also returns whether the future was ready at its first poll. Without
+/// `observe` it awaits the future directly, and the second value is `false`.
+///
+/// For a read, "ready at its first poll" means that data was already waiting. A read that was not ready had to
+/// wait for its source. The answer can be "not ready" when data was waiting: the runtime learns of waiting data
+/// only when it next looks at the socket or the device.
+pub(crate) async fn ready_at_first_poll<F: Future>(observe: bool, future: F) -> (F::Output, bool) {
+    if !observe {
+        return (future.await, false);
+    }
+    let mut future = pin!(future);
+    let mut ready_at_first_poll = None;
+    let output = poll_fn(|context| {
+        let poll = future.as_mut().poll(context);
+        ready_at_first_poll.get_or_insert(poll.is_ready());
+        poll
+    })
+    .await;
+    (output, ready_at_first_poll.unwrap_or(false))
+}
+
+/// Packets that a network device dropped, since it was created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceDrops {
+    /// Packets that the kernel dropped on the way to the reader of the device, which for a TUN device is this
+    /// process. Linux counts several causes in this one number: a full queue of the device, no reader attached to
+    /// the queue, a filter that rejects the packet, and a failed allocation.
+    transmit: u64,
+    /// Packets that the device could not hand to the kernel. For a TUN device these are packets that this process
+    /// wrote.
+    receive: u64,
+}
+
+/// Returns the drop counters of the network device `name` from the text of `/proc/net/dev`.
+fn parse_device_drops(net_dev: &str, name: &str) -> Option<DeviceDrops> {
+    let (_device, counters) = net_dev
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(device, _counters)| device.trim() == name)?;
+    // The columns after the name: 8 for receive (bytes, packets, errors, drops, ...), then 8 for transmit in the
+    // same order.
+    let counters: Vec<u64> = counters
+        .split_ascii_whitespace()
+        .map(|counter| counter.parse().ok())
+        .collect::<Option<_>>()?;
+    Some(DeviceDrops {
+        receive: *counters.get(3)?,
+        transmit: *counters.get(11)?,
+    })
+}
+
+/// Returns the drop counters of the network device `name`, or `None` where they cannot be read. `/proc/net/dev`
+/// lists the devices of the network namespace of this process, which is where its TUN device is.
+fn device_drops(name: &str) -> Option<DeviceDrops> {
+    parse_device_drops(&fs::read_to_string("/proc/net/dev").ok()?, name)
+}
+
+/// Logs the queue settings of the TUN device `name` once, at the `info` level: the length of each of its queues in
+/// packets, the number of queues, and the queueing discipline that the kernel gives a new device. A value that
+/// cannot be read is logged as `unknown`.
+pub(crate) fn log_tun_settings(role: &str, name: &str) {
+    let read = |path: String| {
+        fs::read_to_string(path)
+            .map_or_else(|_| "unknown".to_string(), |text| text.trim().to_string())
+    };
+    let queues = fs::read_dir(format!("/sys/class/net/{name}/queues")).map_or_else(
+        |_| "unknown".to_string(),
+        |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("tx-"))
+                .count()
+                .to_string()
+        },
+    );
+    tracing::info!(
+        tun_name = name,
+        tx_queue_len = read(format!("/sys/class/net/{name}/tx_queue_len")),
+        tx_queues = queues,
+        default_qdisc = read("/proc/sys/net/core/default_qdisc".to_string()),
+        "vsocktun({role}): TUN device queue settings"
+    );
 }
 
 // Background for the two constants below. To save work, the kernel can pass one large frame through a TUN device in
@@ -264,8 +360,8 @@ impl TunnelStats {
 
     /// Renders the counters as one line without a line end: the prefix, `role`, the wall clock in milliseconds since
     /// the Unix epoch, then `key=value` pairs. `process_cpu_millis` is the user and kernel CPU time of the process,
-    /// left out when `None`. For each direction the line gives the sums over all shards, then the packets and the write
-    /// time of each shard.
+    /// and `tun_drops` the drop counters of the TUN device. Each is left out when `None`. For each direction the
+    /// line gives the sums over all shards, then the packets and the write time of each shard.
     ///
     /// Each call starts the next interval of the longest write time. Only [`report`] must call it.
     ///
@@ -276,6 +372,7 @@ impl TunnelStats {
         role: &str,
         unix_millis: u128,
         process_cpu_millis: Option<(u64, u64)>,
+        tun_drops: Option<DeviceDrops>,
     ) -> String {
         let mut line = format!(
             "{STATS_LINE_PREFIX} role={role} t_ms={unix_millis} shards={} sessions={} \
@@ -288,6 +385,13 @@ impl TunnelStats {
         // Writing to a String cannot fail.
         if let Some((user, system)) = process_cpu_millis {
             let _ = write!(line, " cpu_user_ms={user} cpu_system_ms={system}");
+        }
+        if let Some(drops) = tun_drops {
+            let _ = write!(
+                line,
+                " tun_tx_dropped={} tun_rx_dropped={}",
+                drops.transmit, drops.receive
+            );
         }
         let directions: [(&str, DirectionOf); 2] = [
             ("tun_to_vsock", |shard| &shard.tun_to_vsock),
@@ -308,7 +412,7 @@ impl TunnelStats {
                 line,
                 " {name}_packets={} {name}_bytes={} {name}_writes={} {name}_write_us={} \
                  {name}_large_packets={} {name}_segments={} \
-                 {name}_max_packet_bytes={} {name}_write_max_us={}",
+                 {name}_max_packet_bytes={} {name}_write_max_us={} {name}_input_ready={}",
                 sum(|shard| shard.packets),
                 sum(|shard| shard.bytes),
                 sum(|shard| shard.writes),
@@ -317,6 +421,7 @@ impl TunnelStats {
                 sum(|shard| shard.segments),
                 max(|shard| shard.max_packet_bytes),
                 max(|shard| shard.longest_write_micros),
+                sum(|shard| shard.input_ready),
             );
             for (index, shard) in shards.iter().enumerate() {
                 let _ = write!(
@@ -334,7 +439,14 @@ impl TunnelStats {
 ///
 /// `info` is the level that `vsocktun` prints without `-v`. So the lines appear when `--stats-interval-ms` asks for
 /// them and need no higher verbosity, which would also switch on the session and packet logs.
-pub(crate) async fn report(stats: &'static TunnelStats, role: &'static str, interval: Duration) {
+///
+/// `tun_name` is the TUN device of the tunnel, for its drop counters.
+pub(crate) async fn report(
+    stats: &'static TunnelStats,
+    role: &'static str,
+    tun_name: String,
+    interval: Duration,
+) {
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -343,7 +455,15 @@ pub(crate) async fn report(stats: &'static TunnelStats, role: &'static str, inte
             .duration_since(UNIX_EPOCH)
             .map(|since_epoch| since_epoch.as_millis())
             .unwrap_or(0);
-        tracing::info!("{}", stats.render(role, unix_millis, process_cpu_millis()));
+        tracing::info!(
+            "{}",
+            stats.render(
+                role,
+                unix_millis,
+                process_cpu_millis(),
+                device_drops(&tun_name)
+            )
+        );
     }
 }
 
@@ -362,25 +482,41 @@ mod tests {
         stats.record_connect_failure();
         let micros = Duration::from_micros;
         let shard = |index| stats.shard(index).expect("packets are counted");
-        shard(0).tun_to_vsock.record_packet(1_000, 1, 1, micros(40));
+        shard(0)
+            .tun_to_vsock
+            .record_packet(1_000, 1, 1, micros(40), false);
         shard(1)
             .tun_to_vsock
-            .record_packet(60_000, 44, 3, micros(900));
-        shard(1).tun_to_vsock.record_packet(500, 1, 1, micros(10));
-        shard(1).vsock_to_tun.record_packet(1_500, 1, 1, micros(7));
+            .record_packet(60_000, 44, 3, micros(900), true);
+        shard(1)
+            .tun_to_vsock
+            .record_packet(500, 1, 1, micros(10), true);
+        shard(1)
+            .vsock_to_tun
+            .record_packet(1_500, 1, 1, micros(7), false);
 
         assert_eq!(
-            stats.render("enclave", 1_700_000_000_000, Some((1_230, 4_560))),
+            stats.render(
+                "enclave",
+                1_700_000_000_000,
+                Some((1_230, 4_560)),
+                Some(DeviceDrops {
+                    transmit: 12,
+                    receive: 3
+                })
+            ),
             "VSOCKTUN_STATS_V1 role=enclave t_ms=1700000000000 shards=2 sessions=2 \
-             session_errors=1 connect_failures=3 cpu_user_ms=1230 cpu_system_ms=4560 \
+             session_errors=1 connect_failures=3 cpu_user_ms=1230 cpu_system_ms=4560 tun_tx_dropped=12 tun_rx_dropped=3 \
              tun_to_vsock_packets=3 tun_to_vsock_bytes=61500 tun_to_vsock_writes=5 \
              tun_to_vsock_write_us=950 tun_to_vsock_large_packets=1 tun_to_vsock_segments=46 \
              tun_to_vsock_max_packet_bytes=60000 tun_to_vsock_write_max_us=900 \
+             tun_to_vsock_input_ready=2 \
              tun_to_vsock_packets_shard0=1 tun_to_vsock_write_us_shard0=40 \
              tun_to_vsock_packets_shard1=2 tun_to_vsock_write_us_shard1=910 \
              vsock_to_tun_packets=1 vsock_to_tun_bytes=1500 vsock_to_tun_writes=1 \
              vsock_to_tun_write_us=7 vsock_to_tun_large_packets=0 vsock_to_tun_segments=1 \
              vsock_to_tun_max_packet_bytes=1500 vsock_to_tun_write_max_us=7 \
+             vsock_to_tun_input_ready=0 \
              vsock_to_tun_packets_shard0=0 vsock_to_tun_write_us_shard0=0 \
              vsock_to_tun_packets_shard1=1 vsock_to_tun_write_us_shard1=7"
         );
@@ -392,21 +528,21 @@ mod tests {
         let shard = stats.shard(0).expect("packets are counted");
         shard
             .tun_to_vsock
-            .record_packet(100, 1, 1, Duration::from_micros(800));
-        let first = stats.render("parent", 0, None);
+            .record_packet(100, 1, 1, Duration::from_micros(800), false);
+        let first = stats.render("parent", 0, None, None);
         assert!(first.contains(" tun_to_vsock_write_max_us=800 "));
         assert!(!first.contains("cpu_user_ms"));
 
         shard
             .tun_to_vsock
-            .record_packet(100, 1, 1, Duration::from_micros(30));
-        let second = stats.render("parent", 0, None);
+            .record_packet(100, 1, 1, Duration::from_micros(30), false);
+        let second = stats.render("parent", 0, None, None);
         assert!(second.contains(" tun_to_vsock_write_max_us=30 "));
         assert!(second.contains(" tun_to_vsock_write_us=830 "));
 
         assert!(
             stats
-                .render("parent", 0, None)
+                .render("parent", 0, None, None)
                 .contains(" tun_to_vsock_write_max_us=0 ")
         );
     }
@@ -418,9 +554,9 @@ mod tests {
         for _ in 0..1_000 {
             shard
                 .tun_to_vsock
-                .record_packet(100, 1, 1, Duration::from_nanos(1_900));
+                .record_packet(100, 1, 1, Duration::from_nanos(1_900), false);
         }
-        let line = stats.render("parent", 0, None);
+        let line = stats.render("parent", 0, None, None);
         assert!(line.contains(" tun_to_vsock_write_us=1900 "), "{line}");
         assert!(
             line.contains(" tun_to_vsock_write_us_shard0=1900"),
@@ -434,7 +570,7 @@ mod tests {
         let stats = TunnelStats::new(2, false);
         assert!(stats.shard(0).is_none());
         stats.record_session();
-        let line = stats.render("parent", 0, None);
+        let line = stats.render("parent", 0, None, None);
         assert!(line.contains(" sessions=1 "), "{line}");
         assert!(line.contains(" tun_to_vsock_packets=0 "), "{line}");
     }
@@ -506,6 +642,44 @@ mod tests {
         udp[0] = 0x45;
         udp[9] = 17;
         assert_eq!(ipv4_header_bytes(&udp), Some(28));
+    }
+
+    #[test]
+    fn device_drops_are_read_by_device_name() {
+        let net_dev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:    1000      10    0    0    0     0          0         0     1000      10    0    0    0     0       0          0
+vsocktun: 5000000    4000    0    7    0     0          0         0  6000000    4500    0  229    0     0       0          0
+";
+        assert_eq!(
+            parse_device_drops(net_dev, "vsocktun"),
+            Some(DeviceDrops {
+                transmit: 229,
+                receive: 7
+            })
+        );
+        assert_eq!(parse_device_drops(net_dev, "other"), None);
+        assert_eq!(parse_device_drops("vsocktun: 1 2 3", "vsocktun"), None);
+    }
+
+    #[test]
+    fn ready_at_first_poll_tells_waiting_data_from_a_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime should build");
+        runtime.block_on(async {
+            assert_eq!(ready_at_first_poll(true, async { 7 }).await, (7, true));
+            let waited = ready_at_first_poll(true, async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                8
+            })
+            .await;
+            assert_eq!(waited, (8, false));
+            // Without observation the answer is always "not ready".
+            assert_eq!(ready_at_first_poll(false, async { 9 }).await, (9, false));
+        });
     }
 
     #[test]

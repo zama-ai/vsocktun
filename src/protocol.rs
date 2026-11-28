@@ -353,12 +353,19 @@ pub(crate) struct FrameReader {
     payload_len: usize,
     payload_read: usize,
     frame_ready: bool,
+    /// Whether the reader notes for each frame if its first read was ready at its first poll.
+    /// Only the packet counters use the result.
+    observe_first_read: bool,
+    /// Whether the first read of the current frame was ready at its first poll. `None` before
+    /// that poll, and when `observe_first_read` is off.
+    first_read_ready: Option<bool>,
 }
 
 impl FrameReader {
     /// Prepares a reader that rejects frames larger than one local TUN packet
-    /// buffer.
-    pub(crate) fn new(max_payload_bytes: usize) -> Self {
+    /// buffer. With `observe_first_read` it notes for each frame whether its first read
+    /// was ready at its first poll. See [`FrameReader::take_first_read_ready`].
+    pub(crate) fn new(max_payload_bytes: usize, observe_first_read: bool) -> Self {
         Self {
             header: [0_u8; 4],
             header_read: 0,
@@ -367,7 +374,17 @@ impl FrameReader {
             payload_len: 0,
             payload_read: 0,
             frame_ready: false,
+            observe_first_read,
+            first_read_ready: None,
         }
+    }
+
+    /// Returns whether the first read of the current frame was ready at its first poll. If it
+    /// was, bytes of the frame were already waiting in the socket. Returns `false` when the
+    /// reader does not observe its reads. Call it once for each frame, before
+    /// [`FrameReader::finish_frame`].
+    pub(crate) fn take_first_read_ready(&mut self) -> bool {
+        self.first_read_ready.take().unwrap_or(false)
     }
 
     /// Borrows the payload from the most recently completed frame.
@@ -391,6 +408,7 @@ impl FrameReader {
         self.payload_len = 0;
         self.payload_read = 0;
         self.frame_ready = false;
+        self.first_read_ready = None;
     }
 
     fn begin_payload(&mut self) -> io::Result<()> {
@@ -458,7 +476,22 @@ impl FrameReader {
         reader: &mut R,
     ) -> io::Result<Option<usize>> {
         if self.header_read < self.header.len() {
-            match reader.read(&mut self.header[self.header_read..]).await {
+            let read = if self.observe_first_read && self.header_read == 0 {
+                // The first read of a frame. The reader notes at the first poll whether the
+                // read was ready, and keeps the answer. So the answer survives when the caller
+                // drops this future and calls again.
+                let first_read_ready = &mut self.first_read_ready;
+                let mut read = std::pin::pin!(reader.read(&mut self.header));
+                poll_fn(|context| {
+                    let poll = read.as_mut().poll(context);
+                    first_read_ready.get_or_insert(poll.is_ready());
+                    poll
+                })
+                .await
+            } else {
+                reader.read(&mut self.header[self.header_read..]).await
+            };
+            match read {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -872,7 +905,7 @@ mod tests {
         {}
 
         reset_file(&mut file).expect("temporary file should rewind");
-        let mut reader = FrameReader::new(4096);
+        let mut reader = FrameReader::new(4096, false);
         let decoded_len = read_frame(&mut reader, &mut file)
             .expect("reader should decode file-backed packet")
             .expect("reader should produce one packet");
@@ -897,7 +930,7 @@ mod tests {
         {}
 
         reset_file(&mut file).expect("temporary file should rewind");
-        let mut reader = FrameReader::new(4096);
+        let mut reader = FrameReader::new(4096, false);
         let _decoded_len = read_frame(&mut reader, &mut file)
             .expect("reader should decode file-backed packet")
             .expect("reader should produce one packet");
@@ -965,7 +998,7 @@ mod tests {
                 .await
                 .expect("small frame payload should write");
 
-            let mut frame_reader = FrameReader::new(4096);
+            let mut frame_reader = FrameReader::new(4096, false);
             let first_len = frame_reader
                 .read_frame_async(&mut reader)
                 .await
@@ -995,6 +1028,66 @@ mod tests {
                 .expect("second frame should be complete");
             assert_eq!(second_len, large_packet.len());
             assert_eq!(frame_reader.current_payload(), large_packet);
+        });
+    }
+
+    /// Reads one frame of 3 payload bytes whose parts arrive as `parts`, with a pause before
+    /// each part after the first. Returns whether the reader saw the first read as ready.
+    async fn first_read_ready_with(
+        observe: bool,
+        wait_before_first: bool,
+        parts: &[&[u8]],
+    ) -> bool {
+        let (mut writer, mut reader) = tokio_io::duplex(256);
+        let mut frame_reader = FrameReader::new(4096, observe);
+        let pause = || tokio::time::sleep(tokio::time::Duration::from_millis(20));
+        let parts: Vec<Vec<u8>> = parts.iter().map(|part| part.to_vec()).collect();
+        let write = async {
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 || wait_before_first {
+                    pause().await;
+                }
+                writer.write_all(part).await.expect("part should write");
+            }
+        };
+        let read = async {
+            if !wait_before_first {
+                // Let the first part arrive before the first read.
+                tokio::task::yield_now().await;
+            }
+            loop {
+                if let Some(len) = frame_reader
+                    .read_frame_async(&mut reader)
+                    .await
+                    .expect("frame should decode")
+                {
+                    assert_eq!(len, 3);
+                    return frame_reader.take_first_read_ready();
+                }
+            }
+        };
+        tokio::join!(write, read).1
+    }
+
+    #[test]
+    fn first_read_ready_describes_only_the_first_read_of_a_frame() {
+        let runtime = Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime should build");
+        runtime.block_on(async {
+            let header: &[u8] = &[0, 0, 0, 3];
+            let payload: &[u8] = &[7, 8, 9];
+            // The header waits in the socket and the payload comes later: ready.
+            assert!(first_read_ready_with(true, false, &[header, payload]).await);
+            // Only a part of the header waits: also ready, because bytes of the frame waited.
+            assert!(
+                first_read_ready_with(true, false, &[&header[..2], &header[2..], payload]).await
+            );
+            // Nothing waits at the first read, then the whole frame arrives at once: not ready.
+            assert!(!first_read_ready_with(true, true, &[&[0, 0, 0, 3, 7, 8, 9]]).await);
+            // Without observation the answer is always "not ready".
+            assert!(!first_read_ready_with(false, false, &[header, payload]).await);
         });
     }
 }

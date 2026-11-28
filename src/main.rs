@@ -156,13 +156,25 @@ struct StatsArgs {
 struct StatsReporter(Option<tokio::task::JoinHandle<()>>);
 
 impl StatsReporter {
-    /// Starts the reports of `stats` if `args` ask for them.
-    fn start(stats: &'static TunnelStats, role: &'static str, args: StatsArgs) -> Self {
+    /// Starts the reports of `stats` if `args` ask for them, and then also logs the queue
+    /// settings of the TUN device `tun_name` once.
+    fn start(
+        stats: &'static TunnelStats,
+        role: &'static str,
+        tun_name: &str,
+        args: StatsArgs,
+    ) -> Self {
         if args.stats_interval_ms == 0 {
             return Self(None);
         }
+        stats::log_tun_settings(role, tun_name);
         let interval = Duration::from_millis(args.stats_interval_ms);
-        Self(Some(tokio::spawn(stats::report(stats, role, interval))))
+        Self(Some(tokio::spawn(stats::report(
+            stats,
+            role,
+            tun_name.to_owned(),
+            interval,
+        ))))
     }
 }
 
@@ -379,7 +391,7 @@ where
         "vsocktun(parent): listening for tunnel sessions"
     );
     let stats = new_tunnel_stats(tun.queue_count(), &args.stats);
-    let _stats_reporter = StatsReporter::start(stats, "parent", args.stats);
+    let _stats_reporter = StatsReporter::start(stats, "parent", &common.tun_name, args.stats);
 
     tokio::pin!(shutdown);
     loop {
@@ -502,7 +514,7 @@ where
 
     let raw_tun_frames = tun.uses_vnet_hdr();
     let stats = new_tunnel_stats(tun.queue_count(), &args.stats);
-    let _stats_reporter = StatsReporter::start(stats, "enclave", args.stats);
+    let _stats_reporter = StatsReporter::start(stats, "enclave", &args.tun_name, args.stats);
     loop {
         match tokio::select! {
             _ = shutdown.as_mut() => return Ok(()),
@@ -781,7 +793,8 @@ async fn forward_socket_to_tun(
     max_tun_frame_bytes: usize,
     mut cancelled: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut frame_reader = FrameReader::new(max_tun_frame_bytes);
+    // The reader observes its reads only for the counters.
+    let mut frame_reader = FrameReader::new(max_tun_frame_bytes, shard_log.stats.is_some());
     let raw_tun_frames = tun_queue.tcp_gso();
 
     loop {
@@ -805,6 +818,7 @@ async fn forward_socket_to_tun(
         let Some(packet_len) = packet else {
             continue;
         };
+        let input_ready = frame_reader.take_first_read_ready();
 
         {
             let packet = frame_reader.current_payload();
@@ -838,6 +852,7 @@ async fn forward_socket_to_tun(
                             stats::segments_in_frame(packet, raw_tun_frames),
                             writes,
                             write_started.elapsed(),
+                            input_ready,
                         );
                     }
                     shard_log.trace(format_args!("forwarded {packet_len} bytes vsock->tun"));
@@ -876,7 +891,7 @@ async fn forward_tun_to_socket(
             return Ok(());
         }
 
-        let packet_len = tokio::select! {
+        let (packet_len, input_ready) = tokio::select! {
             changed = cancelled.changed() => {
                 match changed {
                     Ok(()) if *cancelled.borrow() => return Ok(()),
@@ -884,8 +899,12 @@ async fn forward_tun_to_socket(
                     Err(_) => return Ok(()),
                 }
             }
-            result = tun_queue.recv(&mut frame_buf[FRAME_HEADER_BYTES..]) => {
-                result.with_context(|| format!("failed to read packet from TUN queue {}", shard_log.shard))?
+            read = stats::ready_at_first_poll(
+                shard_log.stats.is_some(),
+                tun_queue.recv(&mut frame_buf[FRAME_HEADER_BYTES..]),
+            ) => {
+                let (result, ready) = read;
+                (result.with_context(|| format!("failed to read packet from TUN queue {}", shard_log.shard))?, ready)
             }
         };
 
@@ -927,6 +946,7 @@ async fn forward_tun_to_socket(
                         stats::segments_in_frame(packet, raw_tun_frames),
                         writes,
                         write_started.elapsed(),
+                        input_ready,
                     );
                 }
                 shard_log.trace(format_args!("forwarded {packet_len} bytes tun->vsock"));
