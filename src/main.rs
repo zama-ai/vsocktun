@@ -777,6 +777,7 @@ async fn forward_socket_to_tun(
             continue;
         };
         let input_ready = frame_reader.take_first_read_ready();
+        let reads = frame_reader.take_reads();
 
         {
             let packet = frame_reader.current_payload();
@@ -797,7 +798,7 @@ async fn forward_socket_to_tun(
                         stats.vsock_to_tun.record_packet(ForwardedPacket {
                             bytes: packet_len,
                             segments: stats::segments_in_frame(packet, raw_tun_frames),
-                            reads: Some(frame_reader.reads()),
+                            reads: Some(reads),
                             writes,
                             write_time: write_started.elapsed(),
                             input_ready,

@@ -267,14 +267,14 @@ table says otherwise.
 | --- | --- |
 | `<dir>_packets` | Packets forwarded. A packet counts when the destination has accepted its last byte. With raw TUN frames, one packet can carry several TCP segments. |
 | `<dir>_bytes` | Bytes of those packets as read from the source, without the 4-byte length that `vsocktun` adds on the VSOCK stream. |
-| `<dir>_reads` | Read calls that returned bytes of those packets. Divide by `<dir>_packets`. A packet from the VSOCK stream needs at least 2 reads, one for the frame header and one for the payload, and more when the payload arrives in parts. A packet from the TUN queue needs 1, so `tun_to_vsock_reads` is equal to `tun_to_vsock_packets`. |
+| `<dir>_reads` | Reads from the source that returned bytes. `vsocktun` reads from the VSOCK stream into a buffer, as much as the stream has. So one read can supply several small packets, and `vsock_to_tun_reads / vsock_to_tun_packets` can fall far below 1 under load. A large packet can need several reads. A packet from the TUN queue needs 1 read, so `tun_to_vsock_reads` is equal to `tun_to_vsock_packets`. |
 | `<dir>_writes` | Write calls that those packets needed. Equal to `<dir>_packets` when the destination takes each packet in one call. A higher value means that the destination took some packets in parts, because its buffer was almost full. |
 | `<dir>_write_us` | Time from the end of the read of a packet until the destination had accepted all of it, in microseconds, added up over the packets. It includes the write calls, the wait for the destination to accept data, and the wait of the task for a worker thread. It does not include the read, or the time the packet waited in a kernel queue before the read. |
 | `<dir>_large_packets` | Packets that carry more than one segment. See `<dir>_segments`. |
 | `<dir>_segments` | Segments that the packets carry: the number of packets that the same data needs on the wire. `vsocktun` computes it for each frame from the segment size in the virtio-net header and from the lengths in the IPv4 and TCP or UDP headers. Equal to `<dir>_packets` when the kernel batches nothing, and on a tunnel without raw TUN frames. |
 | `<dir>_max_packet_bytes` | Size of the largest packet since the process started. Maximum over the shards. Not a sum. |
 | `<dir>_write_max_us` | Longest time of one packet, measured like `<dir>_write_us`, **since the previous line**. Maximum over the shards. Not a running total. |
-| `<dir>_input_ready` | Packets whose read was ready the first time `vsocktun` polled it: data of the packet was already waiting. For `vsock_to_tun` this is the first read of each frame. Divide by `<dir>_packets` for the share of the forwarded packets. The share can be too low, because `vsocktun` learns of waiting data a moment late. A high share alone does not show a backlog or an overload: when 100 packets arrive together once a second, 99 of them are ready, and the tunnel is idle most of the time. Read it together with the packet rate and the write times. |
+| `<dir>_input_ready` | Packets whose read was ready the first time `vsocktun` polled it: data of the packet was already waiting. For `vsock_to_tun` a packet counts when bytes of it were already in the receive buffer of `vsocktun` at the moment the previous packet was done. If the buffer was empty, the first read for the packet decides. Divide by `<dir>_packets` for the share of the forwarded packets. The share can be too low, because `vsocktun` learns of waiting data a moment late. A high share alone does not show a backlog or an overload: when 100 packets arrive together once a second, 99 of them are ready, and the tunnel is idle most of the time. Read it together with the packet rate and the write times. |
 | `<dir>_packets_shard<i>` | `<dir>_packets` of shard `i` alone. |
 | `<dir>_write_us_shard<i>` | `<dir>_write_us` of shard `i` alone. |
 
@@ -284,13 +284,21 @@ Useful ratios:
 - `<dir>_segments / <dir>_packets`: how many segments the kernel batches into one packet.
 - `<dir>_write_us / <dir>_packets`: mean time that `vsocktun` holds a packet.
 - `<dir>_writes - <dir>_packets`: number of partial writes.
+- `vsock_to_tun_reads / vsock_to_tun_packets`: reads from the VSOCK stream for each packet. Below 1 when one read supplies several packets.
 
-`vsocktun` does not drop packets, and it holds one packet for each shard and
-direction. So it has no drop or queue-length counters. The kernel drops packets
-when a TUN queue is full, and the drop counters of the TUN interface show that.
+`vsocktun` does not drop packets, and it has no queue-length counters. What it
+holds for each shard is small:
 
-The counters cost two clock reads for each packet, also when no lines are
-logged.
+- From TUN to VSOCK: one packet.
+- From VSOCK to TUN: a receive buffer of 256 KiB, or of one frame of the largest
+  size when that is more. With the frame limit of a TUN device with offload
+  (about 64 KiB) each receiving shard allocates 256 KiB. The buffer holds the
+  bytes of one read from the stream, which can be several packets.
+
+The kernel drops packets when a TUN queue is full. `tun_tx_dropped` counts
+these drops, together with drops for other causes.
+
+With `--stats-interval-ms`, the counters cost two clock reads for each packet.
 
 ## Debugging
 

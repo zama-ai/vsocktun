@@ -36,9 +36,9 @@ pub(crate) struct DirectionStats {
     packets: AtomicU64,
     /// Bytes of those packets, without the framing header.
     bytes: AtomicU64,
-    /// Read calls that those packets needed, for packets from the VSOCK stream: at least one read for the frame header
-    /// and one for the payload. Not used for packets from a TUN queue, where one read returns one packet: the report
-    /// gives the packet count as their reads.
+    /// Reads from the VSOCK stream that returned bytes. One read can return several small packets, or a part of a
+    /// large one, so the reads for each packet can be below or above 1. Not used for packets from a TUN queue, where
+    /// one read returns one packet: the report gives the packet count as their reads.
     reads: AtomicU64,
     /// Write calls that those packets needed. More writes than packets means that the destination accepted some packets
     /// only in parts.
@@ -57,8 +57,9 @@ pub(crate) struct DirectionStats {
     /// Longest write time of one packet since the previous [`Self::snapshot`], in nanoseconds. Not a running total.
     longest_write_nanos: AtomicU64,
     /// Packets whose read was ready at its first poll: data of the packet was already waiting. See
-    /// [`ready_at_first_poll`]. From the VSOCK stream this is the first read of the frame. A high share alone does
-    /// not show a backlog: packets that arrive in a burst are all ready after the first one, also on an idle tunnel.
+    /// [`ready_at_first_poll`]. A packet from the VSOCK stream also counts when bytes of it were already in the
+    /// receive buffer. A high share alone does not show a backlog: packets that arrive in a burst are all ready
+    /// after the first one, also on an idle tunnel.
     input_ready: AtomicU64,
 }
 
@@ -69,8 +70,8 @@ pub(crate) struct ForwardedPacket {
     pub(crate) bytes: usize,
     /// Segments that the packet carries. See [`segments_in_frame`].
     pub(crate) segments: u64,
-    /// Read calls that it took to get the packet from the VSOCK stream. `None` for a packet from a TUN queue, which
-    /// always takes one read.
+    /// Reads from the VSOCK stream that returned bytes since the previous packet: 0 when the packet came with an
+    /// earlier read. `None` for a packet from a TUN queue, which always takes one read.
     pub(crate) reads: Option<u64>,
     /// Write calls that it took to hand the packet over.
     pub(crate) writes: u64,

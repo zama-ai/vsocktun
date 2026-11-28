@@ -14,9 +14,6 @@ use ciborium::{de::from_reader, ser::into_writer};
 use std::future::poll_fn;
 use std::io;
 use std::io::Cursor;
-use std::pin::Pin;
-use std::task::Poll;
-use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const HELLO_MAGIC: [u8; 8] = *b"VSTUN002";
@@ -340,93 +337,111 @@ impl Hello {
     }
 }
 
-/// Incremental decoder for framed TUN payloads read from a VSOCK byte stream.
+/// Smallest size of the receive buffer of a [`FrameReader`], in bytes. One read from the socket
+/// can return as much as the buffer has room for, so a buffer of this size takes several small
+/// frames, or the parts of a large one, with one read.
+const MIN_RECEIVE_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Decoder for framed TUN payloads read from a VSOCK byte stream.
 ///
-/// It keeps enough state to resume a partially read frame without assuming that
-/// every socket read returns a whole frame.
+/// It reads from the socket into one buffer, as much as the socket has, and hands out the
+/// frames in place. So one read can serve the header and the payload of a frame, and several
+/// small frames. A frame that is not complete stays in the buffer until the next read.
 #[derive(Debug)]
 pub(crate) struct FrameReader {
-    header: [u8; 4],
-    header_read: usize,
     max_payload_bytes: usize,
-    payload: Vec<u8>,
-    payload_len: usize,
-    payload_read: usize,
-    frame_ready: bool,
-    /// Whether the reader counts the reads of each frame and notes if the first one was ready
-    /// at its first poll. Only the packet counters use the results.
+    /// The bytes from the socket. `buffer[start..end]` is not yet handed out.
+    buffer: Box<[u8]>,
+    start: usize,
+    end: usize,
+    /// Payload length of the frame that [`FrameReader::current_payload`] returns, when a frame
+    /// is ready.
+    ready_payload_len: Option<usize>,
+    /// Whether the reader counts its reads and notes for each frame if it was there without a
+    /// wait. Only the packet counters use the results.
     observe_reads: bool,
-    /// Whether the first read of the current frame was ready at its first poll. `None` before
-    /// that poll, and when `observe_reads` is off.
+    /// Whether the first bytes of the current frame were there without a wait: bytes of it were
+    /// in the buffer when the reader started on it, or the first read for it was ready at its
+    /// first poll. `None` before that is known, and when `observe_reads` is off.
     first_read_ready: Option<bool>,
-    /// Reads of the current frame that returned bytes. Stays 0 when `observe_reads` is off.
+    /// Reads from the socket that returned bytes, since the previous
+    /// [`FrameReader::take_reads`]. Stays 0 when `observe_reads` is off.
     reads: u64,
 }
 
 impl FrameReader {
-    /// Prepares a reader that rejects frames larger than one local TUN packet
-    /// buffer. With `observe_reads` it counts the reads of each frame and notes whether the
-    /// first one was ready at its first poll. See [`FrameReader::reads`] and
-    /// [`FrameReader::take_first_read_ready`].
+    /// Prepares a reader that rejects frames larger than one local TUN packet    /// and buffer. With `observe_reads` it counts its reads and notes for each frame whether it was there without a
+    /// wait. See [`FrameReader::take_reads`] and [`FrameReader::take_first_read_ready`].
     pub(crate) fn new(max_payload_bytes: usize, observe_reads: bool) -> Self {
+        // The buffer must hold the largest frame.
+        let buffer_bytes = MIN_RECEIVE_BUFFER_BYTES.max(FRAME_HEADER_BYTES + max_payload_bytes);
         Self {
-            header: [0_u8; 4],
-            header_read: 0,
             max_payload_bytes,
-            payload: Vec::new(),
-            payload_len: 0,
-            payload_read: 0,
-            frame_ready: false,
+            buffer: vec![0_u8; buffer_bytes].into_boxed_slice(),
+            start: 0,
+            end: 0,
+            ready_payload_len: None,
             observe_reads,
             first_read_ready: None,
             reads: 0,
         }
     }
 
-    /// Returns whether the first read of the current frame was ready at its first poll. If it
-    /// was, bytes of the frame were already waiting in the socket. Returns `false` when the
-    /// reader does not observe its reads. Call it once for each frame, before
-    /// [`FrameReader::finish_frame`].
+    /// Returns whether the first bytes of the current frame were there without a wait: bytes of
+    /// it were in the buffer when the reader started on it, or the first read for it was ready
+    /// at its first poll. Returns `false` when the reader does not observe its reads. Call it
+    /// once for each frame, before [`FrameReader::finish_frame`].
     pub(crate) fn take_first_read_ready(&mut self) -> bool {
         self.first_read_ready.take().unwrap_or(false)
     }
 
-    /// Returns the number of reads that the current frame has needed so far: the reads from
-    /// the socket that returned bytes of it. Returns 0 when the reader does not observe its
-    /// reads.
-    pub(crate) fn reads(&self) -> u64 {
-        self.reads
+    /// Returns the number of reads from the socket that returned bytes since the previous
+    /// call. One read can serve several frames, so the value is 0 for a frame that was already
+    /// in the buffer. Returns 0 when the reader does not observe its reads.
+    pub(crate) fn take_reads(&mut self) -> u64 {
+        std::mem::take(&mut self.reads)
     }
 
     /// Borrows the payload from the most recently completed frame.
     ///
     /// The borrow stays valid until [`FrameReader::finish_frame`] starts the
     /// next packet.
+    ///
+    /// Panics when no frame is ready, which is a bug of the caller:
+    /// [`FrameReader::read_frame_async`] must have returned a length since the previous
+    /// [`FrameReader::finish_frame`].
     pub(crate) fn current_payload(&self) -> &[u8] {
-        debug_assert!(
-            self.frame_ready,
-            "current_payload requires a completed frame"
-        );
-        &self.payload[..self.payload_len]
+        let payload_len = self
+            .ready_payload_len
+            .expect("current_payload requires a completed frame");
+        let payload_start = self.start + FRAME_HEADER_BYTES;
+        &self.buffer[payload_start..payload_start + payload_len]
     }
 
-    /// Marks the current frame as consumed while keeping any allocated storage
-    /// for reuse by the next packet.
+    /// Marks the current frame as consumed. The bytes after it stay in the buffer for the
+    /// next frame.
     pub(crate) fn finish_frame(&mut self) {
-        self.header = [0_u8; 4];
-        self.header_read = 0;
-        self.payload.clear();
-        self.payload_len = 0;
-        self.payload_read = 0;
-        self.frame_ready = false;
+        if let Some(payload_len) = self.ready_payload_len.take() {
+            self.start += FRAME_HEADER_BYTES + payload_len;
+            if self.start == self.end {
+                // Nothing is left: the next read starts at the front of the buffer.
+                self.start = 0;
+                self.end = 0;
+            }
+        }
         if self.observe_reads {
             self.first_read_ready = None;
-            self.reads = 0;
         }
     }
 
-    fn begin_payload(&mut self) -> io::Result<()> {
-        let payload_len = u32::from_be_bytes(self.header) as usize;
+    /// Returns the payload length that the header at the front of the buffered bytes names, or
+    /// `None` when the header is not complete yet.
+    fn buffered_payload_len(&self) -> io::Result<Option<usize>> {
+        let Some(header) = self.buffer[self.start..self.end].first_chunk::<FRAME_HEADER_BYTES>()
+        else {
+            return Ok(None);
+        };
+        let payload_len = u32::from_be_bytes(*header) as usize;
         if payload_len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -442,113 +457,89 @@ impl FrameReader {
                 ),
             ));
         }
-
-        self.payload.clear();
-        if self.payload.capacity() < payload_len {
-            self.payload.reserve(payload_len);
-        }
-        self.payload_len = payload_len;
-        self.payload_read = 0;
-        Ok(())
+        Ok(Some(payload_len))
     }
 
-    async fn read_payload_async<R: AsyncRead + Unpin>(
-        &mut self,
-        reader: &mut R,
-    ) -> io::Result<usize> {
-        debug_assert_eq!(self.payload.len(), self.payload_read);
-
-        let remaining = self.payload_len.saturating_sub(self.payload_read);
-        let read = poll_fn(|cx| {
-            let spare = self.payload.spare_capacity_mut();
-            let available = spare.len();
-            let to_read = remaining.min(available);
-            let mut read_buf = ReadBuf::uninit(&mut spare[..to_read]);
-            match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
-                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await?;
-
-        // Safety: `poll_read` initialized exactly `read` bytes into the slice borrowed from
-        // `spare_capacity_mut`, and the vector length tracked initialized bytes before the call.
-        unsafe {
-            self.payload.set_len(self.payload_read + read);
-        }
-        self.payload_read += read;
-        Ok(read)
+    /// Returns the payload length of the frame at the front of the buffered bytes when the
+    /// whole frame is there.
+    fn buffered_frame(&self) -> io::Result<Option<usize>> {
+        Ok(self
+            .buffered_payload_len()?
+            .filter(|payload_len| self.end - self.start >= FRAME_HEADER_BYTES + payload_len))
     }
 
-    /// Advances decoding by reading as many bytes as are currently available.
+    /// Moves the buffered bytes to the front of the buffer when the frame that they start does
+    /// not fit behind them. The bytes are a part of one frame, so this copies less than one
+    /// frame. When the reader keeps up with the socket the buffer runs empty between reads,
+    /// [`FrameReader::finish_frame`] starts again at the front, and nothing is copied.
+    fn make_room(&mut self, payload_len: Option<usize>) {
+        // Without a complete header the frame can have any size up to the maximum.
+        let frame_bytes = FRAME_HEADER_BYTES + payload_len.unwrap_or(self.max_payload_bytes);
+        if self.start > 0 && self.buffer.len() - self.start < frame_bytes {
+            self.buffer.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+    }
+
+    /// Advances decoding with at most one read from the socket, which takes as many bytes as
+    /// are available and fit in the buffer.
     ///
     /// Returns `Ok(None)` while the frame is still incomplete and `Ok(Some(len))`
-    /// once a full packet payload is ready in [`FrameReader::current_payload`].
+    /// once a full packet payload is ready in [`FrameReader::current_payload`]. It does not
+    /// read when the buffer already holds a whole frame.
     pub(crate) async fn read_frame_async<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
     ) -> io::Result<Option<usize>> {
-        if self.header_read < self.header.len() {
-            let read = if self.observe_reads && self.header_read == 0 {
-                // The first read of a frame. The reader notes at the first poll whether the
-                // read was ready, and keeps the answer. So the answer survives when the caller
-                // drops this future and calls again.
-                let first_read_ready = &mut self.first_read_ready;
-                let mut read = std::pin::pin!(reader.read(&mut self.header));
-                poll_fn(|context| {
-                    let poll = read.as_mut().poll(context);
-                    first_read_ready.get_or_insert(poll.is_ready());
-                    poll
-                })
-                .await
-            } else {
-                reader.read(&mut self.header[self.header_read..]).await
-            };
-            match read {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "vsock shard closed while reading packet header",
-                    ));
-                }
-                Ok(read) => {
-                    self.header_read += read;
-                    if self.observe_reads {
-                        self.reads += 1;
-                    }
-                }
-                Err(err) => return Err(err),
+        if let Some(payload_len) = self.buffered_frame()? {
+            if self.observe_reads {
+                self.first_read_ready.get_or_insert(true);
             }
-
-            if self.header_read < self.header.len() {
-                return Ok(None);
-            }
-
-            self.begin_payload()?;
+            self.ready_payload_len = Some(payload_len);
+            return Ok(Some(payload_len));
         }
 
-        match self.read_payload_async(reader).await {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "vsock shard closed while reading packet payload",
-                ));
-            }
-            Ok(_read) => {
-                if self.observe_reads {
-                    self.reads += 1;
-                }
-            }
-            Err(err) => return Err(err),
+        if self.observe_reads && self.start < self.end {
+            // Bytes of this frame are in the buffer already, so its first bytes did not wait
+            // for the caller. An earlier answer for the same frame stays.
+            self.first_read_ready.get_or_insert(true);
+        }
+        let payload_len = self.buffered_payload_len()?;
+        self.make_room(payload_len);
+        let free = &mut self.buffer[self.end..];
+        let read = if self.observe_reads && self.first_read_ready.is_none() {
+            // The first read for this frame. The reader notes at the first poll whether the
+            // read was ready, and keeps the answer. So the answer survives when the caller
+            // drops this future and calls again.
+            let first_read_ready = &mut self.first_read_ready;
+            let mut read = std::pin::pin!(reader.read(free));
+            poll_fn(|context| {
+                let poll = read.as_mut().poll(context);
+                first_read_ready.get_or_insert(poll.is_ready());
+                poll
+            })
+            .await?
+        } else {
+            reader.read(free).await?
+        };
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                if payload_len.is_some() {
+                    "vsock shard closed while reading packet payload"
+                } else {
+                    "vsock shard closed while reading packet header"
+                },
+            ));
+        }
+        self.end += read;
+        if self.observe_reads {
+            self.reads += 1;
         }
 
-        if self.payload_read < self.payload_len {
-            return Ok(None);
-        }
-
-        self.frame_ready = true;
-        Ok(Some(self.payload_len))
+        self.ready_payload_len = self.buffered_frame()?;
+        Ok(self.ready_payload_len)
     }
 }
 
@@ -730,56 +721,28 @@ mod tests {
         best
     }
 
-    fn frame_reader_payload_capacity(reader: &FrameReader) -> usize {
-        reader.payload.capacity()
+    /// Decodes the next frame from `input` and returns a copy of its payload.
+    fn read_frame(reader: &mut FrameReader, input: &mut &[u8]) -> io::Result<Vec<u8>> {
+        test_runtime().block_on(async {
+            loop {
+                if reader.read_frame_async(input).await?.is_some() {
+                    let payload = reader.current_payload().to_vec();
+                    reader.finish_frame();
+                    return Ok(payload);
+                }
+            }
+        })
     }
 
-    fn read_frame<R: Read>(reader: &mut FrameReader, input: &mut R) -> io::Result<Option<usize>> {
-        loop {
-            if reader.header_read < reader.header.len() {
-                match input.read(&mut reader.header[reader.header_read..]) {
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "vsock shard closed while reading packet header",
-                        ));
-                    }
-                    Ok(read) => {
-                        reader.header_read += read;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                    Err(err) => return Err(err),
-                }
-
-                if reader.header_read < reader.header.len() {
-                    continue;
-                }
-
-                reader.begin_payload()?;
-                reader.payload.resize(reader.payload_len, 0);
-            }
-
-            match input.read(&mut reader.payload[reader.payload_read..reader.payload_len]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "vsock shard closed while reading packet payload",
-                    ));
-                }
-                Ok(read) => {
-                    reader.payload_read += read;
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(err) => return Err(err),
-            }
-
-            if reader.payload_read < reader.payload_len {
-                continue;
-            }
-
-            reader.frame_ready = true;
-            return Ok(Some(reader.payload_len));
-        }
+    /// Returns the bytes of one frame with `payload`.
+    fn frame_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0_u8; super::FRAME_HEADER_BYTES];
+        frame.extend_from_slice(payload);
+        let mut written = Vec::new();
+        let mut pending =
+            PendingSliceWrite::framed(&mut frame).expect("packet should fit into framed payload");
+        while !write_pending_slice(&mut pending, &mut written).expect("frame should write") {}
+        written
     }
 
     fn write_pending_slice<W: Write>(
@@ -916,53 +879,189 @@ mod tests {
         // This proves the length-prefix framing preserves payload boundaries when
         // packets move between stream-oriented VSOCK and packet-oriented TUN.
         let packet = vec![1_u8, 2, 3, 4, 5];
-        let mut frame = vec![0_u8, 0, 0, 0, 1, 2, 3, 4, 5];
-        let mut outgoing =
-            PendingSliceWrite::framed(&mut frame).expect("packet should fit into framed payload");
-        let mut file = tempfile().expect("temporary file should be created");
+        let stream = frame_bytes(&packet);
+        assert_eq!(stream, [0, 0, 0, 5, 1, 2, 3, 4, 5]);
 
-        while !write_pending_slice(&mut outgoing, &mut file)
-            .expect("packet should write to temporary file")
-        {}
-
-        reset_file(&mut file).expect("temporary file should rewind");
         let mut reader = FrameReader::new(4096, false);
-        let decoded_len = read_frame(&mut reader, &mut file)
-            .expect("reader should decode file-backed packet")
-            .expect("reader should produce one packet");
-        let decoded = reader.current_payload();
-
-        assert_eq!(decoded_len, packet.len());
+        let decoded = read_frame(&mut reader, &mut stream.as_slice())
+            .expect("reader should decode the packet");
         assert_eq!(decoded, packet);
     }
 
     #[test]
-    fn frame_reader_keeps_payload_storage_after_completed_frame() {
-        // This guards the reuse path that avoids reallocating for every packet on
-        // long-lived shard streams.
-        let packet = [9_u8, 8, 7, 6, 5];
-        let mut frame = vec![0_u8, 0, 0, 0, 9, 8, 7, 6, 5];
-        let mut outgoing =
-            PendingSliceWrite::framed(&mut frame).expect("packet should fit into framed payload");
-        let mut file = tempfile().expect("temporary file should be created");
+    fn one_read_serves_all_frames_that_wait() {
+        // 100 small frames wait in the socket. A reader that asks for the header and the
+        // payload of each frame alone needs 200 reads for them.
+        let mut stream = Vec::new();
+        for index in 0..100_u8 {
+            stream.extend_from_slice(&frame_bytes(&[index; 64]));
+        }
+        let mut input = stream.as_slice();
+        let mut reader = FrameReader::new(4096, true);
+        let mut reads = 0;
+        for index in 0..100_u8 {
+            let decoded = read_frame_counted(&mut reader, &mut input, &mut reads)
+                .expect("reader should decode each frame");
+            assert_eq!(decoded.0, vec![index; 64]);
+            // The first frame needs the read. The others are in the buffer already, so they
+            // are there without a wait.
+            if index > 0 {
+                assert!(decoded.1, "frame {index}");
+            }
+        }
+        assert_eq!(reads, 1);
+        assert!(input.is_empty());
+    }
 
-        while !write_pending_slice(&mut outgoing, &mut file)
-            .expect("packet should write to temporary file")
-        {}
+    /// Like [`read_frame`], and adds the reads of the frame to `reads`. Also returns whether
+    /// the frame was there without a wait.
+    fn read_frame_counted(
+        reader: &mut FrameReader,
+        input: &mut &[u8],
+        reads: &mut u64,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        test_runtime().block_on(async {
+            loop {
+                if reader.read_frame_async(input).await?.is_some() {
+                    let payload = reader.current_payload().to_vec();
+                    let ready = reader.take_first_read_ready();
+                    *reads += reader.take_reads();
+                    reader.finish_frame();
+                    return Ok((payload, ready));
+                }
+            }
+        })
+    }
 
-        reset_file(&mut file).expect("temporary file should rewind");
-        let mut reader = FrameReader::new(4096, false);
-        let _decoded_len = read_frame(&mut reader, &mut file)
-            .expect("reader should decode file-backed packet")
-            .expect("reader should produce one packet");
-        let capacity_before_finish = frame_reader_payload_capacity(&reader);
+    /// Gives out its bytes in pieces of at most `chunk_size` for each read.
+    struct ChunkedReader<'a> {
+        bytes: &'a [u8],
+        chunk_size: usize,
+    }
 
-        assert!(capacity_before_finish >= packet.len());
-        reader.finish_frame();
-        assert_eq!(
-            frame_reader_payload_capacity(&reader),
-            capacity_before_finish
-        );
+    impl tokio::io::AsyncRead for ChunkedReader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let count = self
+                .chunk_size
+                .min(self.bytes.len())
+                .min(buffer.remaining());
+            let (now, later) = self.bytes.split_at(count);
+            buffer.put_slice(now);
+            self.bytes = later;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn a_frame_whose_header_came_with_an_earlier_read_counts_as_ready() {
+        test_runtime().block_on(async {
+            let (mut writer, mut socket) = tokio_io::duplex(256);
+            let mut reader = FrameReader::new(4096, true);
+            // One read returns all of frame A and the header of frame B.
+            writer
+                .write_all(&[0, 0, 0, 2, 1, 2, 0, 0, 0, 3])
+                .await
+                .expect("first part should write");
+            assert_eq!(
+                reader.read_frame_async(&mut socket).await.expect("frame A"),
+                Some(2)
+            );
+            assert_eq!(reader.current_payload(), [1, 2]);
+            reader.finish_frame();
+
+            // The payload of B arrives later, so the read for it has to wait.
+            let write_later = async {
+                tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+                writer
+                    .write_all(&[7, 8, 9])
+                    .await
+                    .expect("payload should write");
+            };
+            let read = async {
+                loop {
+                    if reader
+                        .read_frame_async(&mut socket)
+                        .await
+                        .expect("frame B")
+                        .is_some()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(write_later, read);
+            assert_eq!(reader.current_payload(), [7, 8, 9]);
+            // The first bytes of B were in the buffer before the reader asked for B.
+            assert!(reader.take_first_read_ready());
+        });
+    }
+
+    #[test]
+    fn frames_survive_any_split_of_the_stream_into_reads() {
+        // Frames of several sizes, the largest as large as the reader accepts. The stream
+        // arrives in pieces whose size has no relation to the frames, so headers and payloads
+        // are cut at every possible place, and the buffer has to move a partial frame to its
+        // front many times.
+        let max_payload = 5_000;
+        let payloads: Vec<Vec<u8>> = (0..400_usize)
+            .map(|index| vec![(index % 251) as u8; [1, 3, 64, 1_448, max_payload][index % 5]])
+            .collect();
+        let stream: Vec<u8> = payloads
+            .iter()
+            .flat_map(|payload| frame_bytes(payload))
+            .collect();
+
+        for chunk_size in [1, 2, 3, 5, 7, 1_000, 4_999, 70_000] {
+            // A buffer of the smallest size that the reader allows, to force the moves.
+            let mut reader = FrameReader::new(max_payload, false);
+            reader.buffer = vec![0_u8; super::FRAME_HEADER_BYTES + max_payload].into_boxed_slice();
+            let mut input = ChunkedReader {
+                bytes: &stream,
+                chunk_size,
+            };
+            test_runtime().block_on(async {
+                for (index, payload) in payloads.iter().enumerate() {
+                    loop {
+                        let frame = reader
+                            .read_frame_async(&mut input)
+                            .await
+                            .expect("reader should decode each frame");
+                        if frame.is_some() {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        reader.current_payload(),
+                        payload.as_slice(),
+                        "frame {index} with reads of {chunk_size} bytes"
+                    );
+                    reader.finish_frame();
+                }
+            });
+            assert!(input.bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn frame_reader_rejects_bad_lengths_and_a_closed_stream() {
+        let read = |stream: &[u8]| read_frame(&mut FrameReader::new(16, false), &mut &*stream);
+        // A frame without payload.
+        let err = read(&[0, 0, 0, 0]).expect_err("an empty frame should be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // A payload that is larger than the reader accepts.
+        let err = read(&[0, 0, 0, 17]).expect_err("a frame that is too large should be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // The stream ends inside the header, and inside the payload.
+        let err = read(&[0, 0]).expect_err("a cut header should be an error");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("header"), "{err}");
+        let err = read(&[0, 0, 0, 4, 1, 2]).expect_err("a cut payload should be an error");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("payload"), "{err}");
     }
 
     #[test]
