@@ -315,6 +315,38 @@ these drops, together with drops for other causes.
 
 With `--stats-interval-ms`, the counters cost two clock reads for each packet.
 
+## Link test (experimental)
+
+The link test measures the byte rate of the VSOCK link between an enclave and its parent. It sends plain bytes over VSOCK streams, with no TUN device, no TCP and no frames. Use it to learn what the link can carry, and compare the rate of the tunnel with that.
+
+The parent listens, on a port that the tunnel does not use:
+
+```sh
+vsocktun linktest-parent --vsock-port 2102
+```
+
+The enclave runs the cases and prints one line for each:
+
+```sh
+vsocktun linktest-enclave --vsock-port 2102 --seconds 5 --streams 1,4,32 --buffer-bytes 0,1048576,4194304
+```
+
+A case is one combination of a receive buffer size (`--buffer-bytes`, where 0 keeps the kernel default), a stream count (`--streams`) and a direction (`--directions`, from `to-parent`, `to-enclave` and `both`). The defaults give 27 cases. Each case runs for a warm-up of one second and then for `--seconds`. Both sides write chunks of `--chunk-bytes` (default 65536, the size of the largest packet of the tunnel). Each stream has one blocking thread for each direction on each side.
+
+A result line looks like this:
+
+```
+VSOCKTUN_LINKTEST_V1 streams=4 direction=both buffer_bytes=4194304 chunk_bytes=65536 seconds=5.001 to_parent_bytes=35956326400 to_parent_mb_per_s=7190.2 to_enclave_bytes=35900948480 to_enclave_mb_per_s=7178.6 enclave_cpu_ms=9220 parent_cpu_ms=9200
+```
+
+- `to_parent_*` and `to_enclave_*` count the bytes that the receiving side read in the measured time. MB is 10^6 bytes.
+- `enclave_cpu_ms` and `parent_cpu_ms` are the CPU time of the two `vsocktun` processes in the measured time. They do not hold the time of the kernel threads of the VSOCK driver.
+- A case that fails prints `error="..."` in place of the results, and the test goes on with the next case. A case fails when a stream cannot connect, when the parent does not answer, and when any thread of any stream stops before the end of the measured time, on either side. So a result always is for the stream count that its line shows.
+
+Run the test while nothing else uses the link, or the result is the rate that the other traffic leaves. The parent keeps the byte counts of each case apart, so two enclaves that test against one parent at the same time do not count each other's bytes. They do share the link, and `parent_cpu_ms` is the time of the whole parent process.
+
+The parent checks the sizes that a stream asks for against the limits of the command line (`--chunk-bytes` up to 16 MiB, `--buffer-bytes` 0 or at least 262144), and closes a stream that asks for more.
+
 ## Debugging
 
 When traffic does not appear to flow through the tunnel:

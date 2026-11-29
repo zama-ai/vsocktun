@@ -418,7 +418,7 @@ pub(crate) fn segments_in_frame(frame: &[u8], raw_tun_frames: bool) -> u64 {
 ///
 /// [`report`] calls this once for each stats line, not for each packet. The process must report the value itself:
 /// nothing outside an enclave can see the CPU time of a process inside it.
-fn process_cpu_millis() -> Option<(u64, u64)> {
+pub(crate) fn process_cpu_millis() -> Option<(u64, u64)> {
     parse_process_cpu_millis(&fs::read_to_string("/proc/self/stat").ok()?)
 }
 

@@ -11,6 +11,7 @@
 //!   stream so independent inner flows do not all contend on one ordered outer
 //!   transport
 
+mod linktest;
 mod protocol;
 mod stats;
 mod tun;
@@ -68,6 +69,10 @@ struct Cli {
 enum Mode {
     Parent(ParentArgs),
     Enclave(EnclaveArgs),
+    /// Parent side of the test of the raw VSOCK link (experimental). See [`linktest`].
+    LinktestParent(linktest::ParentArgs),
+    /// Enclave side of the test of the raw VSOCK link (experimental). See [`linktest`].
+    LinktestEnclave(linktest::EnclaveArgs),
 }
 
 /// Parent-side tunnel parameters.
@@ -306,6 +311,8 @@ impl Cli {
         match &self.mode {
             Mode::Parent(args) => args.common.tokio_worker_threads,
             Mode::Enclave(args) => args.tokio_worker_threads,
+            // The link test has its own threads and no runtime.
+            Mode::LinktestParent(_) | Mode::LinktestEnclave(_) => 1,
         }
     }
 }
@@ -323,6 +330,12 @@ fn main() -> Result<()> {
         .without_time()
         .init();
 
+    let cli = match cli.mode {
+        Mode::LinktestParent(args) => return linktest::serve(args),
+        Mode::LinktestEnclave(args) => return linktest::run(args),
+        mode => Cli { mode, ..cli },
+    };
+
     let runtime = Builder::new_multi_thread()
         .worker_threads(worker_threads)
         .thread_name("vsocktun")
@@ -337,6 +350,9 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.mode {
         Mode::Parent(args) => run_parent(args, std::future::pending()).await,
         Mode::Enclave(args) => run_enclave(args, std::future::pending()).await,
+        Mode::LinktestParent(_) | Mode::LinktestEnclave(_) => {
+            unreachable!("main runs the link test without a runtime")
+        }
     }
 }
 
@@ -2125,7 +2141,7 @@ mod tests {
             args.extend_from_slice(extra);
             match Cli::try_parse_from(args).expect("CLI should parse").mode {
                 Mode::Enclave(args) => args.stats,
-                Mode::Parent(_) => panic!("parsed the enclave command as parent"),
+                _ => panic!("did not parse the enclave command as enclave"),
             }
         };
 
@@ -2153,7 +2169,7 @@ mod tests {
 
         match parse("4194304").expect("CLI should parse").mode {
             Mode::Enclave(args) => assert_eq!(args.vsock.vsock_buffer_bytes, Some(4_194_304)),
-            Mode::Parent(_) => panic!("parsed the enclave command as parent"),
+            _ => panic!("did not parse the enclave command as enclave"),
         }
         assert!(parse("262144").is_ok());
         // Below the kernel default: the buffer would shrink.

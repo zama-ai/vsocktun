@@ -1194,6 +1194,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tun-rs",
+ "vsock",
 ]
 
 [[package]]

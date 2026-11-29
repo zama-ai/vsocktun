@@ -17,6 +17,7 @@ libc = "=0.2.186"  # C library bindings - LOW RISK: rust-lang project, already i
 route_manager = { version = "=0.2.11" }  # MEDIUM RISK: small focused networking crate already pulled transitively by tun-rs; used directly by vsocktun to install enclave routes without depending on extra runtime binaries in the enclave image
 tokio = { version = "=1.52.3", features = ["full"] }  # Async runtime - LOW RISK: tokio team, industry standard
 tokio-vsock = "=0.7.2"  # Async virtio socket support - MEDIUM RISK: same rust-vsock org/owners as vsock, 5M+ downloads
+vsock = "=0.5.4"  # Blocking virtio socket support - MEDIUM RISK: rust-vsock org, already in the dependency tree through tokio-vsock; used by the link test, which measures the VSOCK link with blocking threads and no async runtime
 tracing = { version = "=0.1.44", features = ["log"] }  # Application instrumentation - LOW RISK: tokio-rs team
 tracing-subscriber = { version = "=0.3.22", features = ["fmt", "std"] }  # Tracing subscriber - LOW RISK: tokio-rs team
 tun-rs = { version = "=2.8.3", features = ["async_tokio"] }  # Cross-platform TUN/TAP library - MEDIUM RISK: tun-rs team
