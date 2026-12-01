@@ -260,13 +260,11 @@ pub(crate) fn log_stall(role: &str, direction: &str, shard: usize, packet: &Forw
     );
 }
 
-/// Measures how late the runtime runs a task that asks to sleep for one millisecond, and keeps the longest
-/// delay for the next report. Runs until it is dropped.
+/// Records how late this monitoring task resumes after a one-millisecond sleep.
+/// Each report takes the maximum delay since the previous report.
 ///
-/// A long delay means that no thread of the runtime was free to run a task at that time: all of them were inside
-/// a call that did not return, or the kernel did not run them. Then every shard stalls at once, whatever its
-/// socket and its TUN queue do. The timer of the runtime has a resolution of one millisecond, so delays below
-/// that say nothing.
+/// Other workers may continue forwarding packets while this task waits to run.
+/// The runtime timer has one-millisecond resolution.
 pub(crate) async fn measure_scheduler_lag() {
     const SLEEP: Duration = Duration::from_millis(1);
     loop {
