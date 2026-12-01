@@ -28,7 +28,7 @@ const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
 const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
 
 /// Sets a VSOCK buffer size option of `socket`.
-fn set_buffer_option(socket: &VsockStream, option: libc::c_int, bytes: u64) -> io::Result<()> {
+fn set_buffer_option(socket: &impl AsRawFd, option: libc::c_int, bytes: u64) -> io::Result<()> {
     // SAFETY: the file descriptor is open for the lifetime of `socket`. The value pointer is
     // valid for reads of the length that is passed with it, and the kernel copies the value
     // before the call returns.
@@ -48,6 +48,14 @@ fn set_buffer_option(socket: &VsockStream, option: libc::c_int, bytes: u64) -> i
     }
 }
 
+/// Sets the receive buffer of a VSOCK socket to `bytes`. The caller must only raise a buffer,
+/// see [`raise_receive_buffers`].
+pub(crate) fn raise_receive_buffer(socket: &impl AsRawFd, bytes: u64) -> io::Result<()> {
+    // The maximum goes first: the kernel limits the size to it.
+    set_buffer_option(socket, SO_VM_SOCKETS_BUFFER_MAX_SIZE, bytes)?;
+    set_buffer_option(socket, SO_VM_SOCKETS_BUFFER_SIZE, bytes)
+}
+
 /// Sets the receive buffer of each shard socket to `bytes`.
 ///
 /// The caller must only raise a buffer. The peer can already have sent as many bytes as the
@@ -56,12 +64,9 @@ fn set_buffer_option(socket: &VsockStream, option: libc::c_int, bytes: u64) -> i
 /// this: it accepts no value below the size that the kernel gives a new socket.
 pub(crate) fn raise_receive_buffers(shards: &[VsockStream], bytes: u64) -> Result<()> {
     for (shard, socket) in shards.iter().enumerate() {
-        // The maximum goes first: the kernel limits the size to it.
-        set_buffer_option(socket, SO_VM_SOCKETS_BUFFER_MAX_SIZE, bytes)
-            .and_then(|()| set_buffer_option(socket, SO_VM_SOCKETS_BUFFER_SIZE, bytes))
-            .with_context(|| {
-                format!("failed to set the VSOCK buffer of shard {shard} to {bytes} bytes")
-            })?;
+        raise_receive_buffer(socket, bytes).with_context(|| {
+            format!("failed to set the VSOCK buffer of shard {shard} to {bytes} bytes")
+        })?;
     }
     Ok(())
 }
