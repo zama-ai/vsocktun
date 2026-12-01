@@ -312,11 +312,12 @@ fn serve_stream(mut stream: VsockStream, parent: &'static Parent) -> Result<()> 
     match (header.kind, sender) {
         (Kind::ToEnclave, Some(sender)) => sender(),
         (_, sender) => {
+            // Cloned before the sender starts: a failure here then closes the whole stream.
+            let handle = stream.try_clone()?;
             if let Some(sender) = sender {
                 thread::spawn(sender);
             }
             let counter = case.new_receiver();
-            let handle = stream.try_clone()?;
             receive(stream, &counter);
             finish(&handle, &case);
         }
@@ -471,14 +472,16 @@ struct RunningCase {
 
 impl RunningCase {
     /// Starts a thread of the case. A thread that ends before the case stops counts as ended.
-    fn spawn(&mut self, work: impl FnOnce(&AtomicBool) + Send + 'static) {
+    fn spawn(&mut self, work: impl FnOnce(&AtomicBool) + Send + 'static) -> Result<()> {
         let (case, stop) = (self.case.clone(), self.stop.clone());
-        self.threads.push(thread::spawn(move || {
+        let thread = thread::Builder::new().spawn(move || {
             work(&stop);
             if !stop.load(Ordering::Relaxed) {
                 case.ended.fetch_add(1, Ordering::Relaxed);
             }
-        }));
+        })?;
+        self.threads.push(thread);
+        Ok(())
     }
 }
 
@@ -504,16 +507,20 @@ fn run_case(args: &EnclaveArgs, header: Header, streams: u16) -> Result<String> 
     };
     for _ in 0..streams {
         let stream = connect(args, header)?;
-        if header.kind != Kind::ToEnclave {
-            let writer = stream.try_clone()?;
-            let chunk_bytes = header.chunk_bytes as usize;
-            running.spawn(move |stop| send(writer, chunk_bytes, stop));
-        }
-        if header.kind != Kind::ToParent {
-            let (reader, counter) = (stream.try_clone()?, running.case.new_receiver());
-            running.spawn(move |_| receive(reader, &counter));
-        }
+        // All clones are made and the stream is kept before a thread starts: the drop of the
+        // case can then always wake the threads of the stream.
+        let clone = |wanted: bool| wanted.then(|| stream.try_clone()).transpose();
+        let writer = clone(header.kind != Kind::ToEnclave)?;
+        let reader = clone(header.kind != Kind::ToParent)?;
         running.streams.push(stream);
+        if let Some(writer) = writer {
+            let chunk_bytes = header.chunk_bytes as usize;
+            running.spawn(move |stop| send(writer, chunk_bytes, stop))?;
+        }
+        if let Some(reader) = reader {
+            let counter = running.case.new_receiver();
+            running.spawn(move |_| receive(reader, &counter))?;
+        }
     }
 
     let read_local = || {
