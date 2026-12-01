@@ -16,7 +16,7 @@ let
     buildPhase = "$CC -Wall -Wextra -Werror -O2 -o init init.c";
     installPhase = ''install -Dm755 init "$out/bin/init"'';
   };
-  kernelBase = pkgs.linuxKernel.kernels.linux_6_12;
+  kernelBase = pkgs.linuxKernel.kernels.linux_6_18;
   kernelConfig =
     (kernelBase.override {
       # alldefconfig accepts a full baseline through KCONFIG_ALLCONFIG and fills
@@ -49,6 +49,19 @@ let
       pname = "kms-enclave-linux";
       inherit (kernelBase) version src;
       configfile = kernelConfig;
+      kernelPatches = [
+        {
+          # Parent and enclave both run the virtio vsock driver. Its pushback
+          # logic can make each side stop receiving while the other cannot
+          # send, which deadlocks the vsock link. This is version 3 of AWS's
+          # fix, with its context lines refreshed for Linux 6.18:
+          # https://lore.kernel.org/all/20250402150646.42855-1-graf@amazon.com/
+          # The problem was first described in
+          # https://lore.kernel.org/all/20241115103016.86461-1-graf@amazon.com/
+          name = "vsock-virtio-remove-queued-replies-pushback";
+          patch = ./linux-vsock-remove-queued-replies-pushback.patch;
+        }
+      ];
       extraMakeFlags = [
         "KBUILD_BUILD_USER=nixbuild"
         "KBUILD_BUILD_HOST=nixbuilder"
