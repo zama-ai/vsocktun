@@ -268,7 +268,7 @@ Values for the process:
 | `cpu_user_ms`, `cpu_system_ms` | CPU time of the `vsocktun` process in user mode and in the kernel, from `/proc/self/stat`. Absent where that file does not exist. |
 | `tun_tx_dropped` | Transmit drops of the TUN interface since it was created, from `/proc/net/dev`: packets that the kernel dropped on the way to `vsocktun`. Linux counts several causes in this one number. A full queue of the device, which means that `vsocktun` did not read fast enough, is one of them. The others are a queue with no reader attached, a filter that rejects the packet, and a failed allocation. Left out when `/proc/net/dev` cannot be read. |
 | `tun_rx_dropped` | Packets that `vsocktun` wrote to the TUN device and that the kernel dropped, since the device was created. |
-| `sched_lag_max_us` | Longest delay of the runtime **since the previous line**, in microseconds: how late it ran a task that asked to sleep for 1 ms. A long delay means that no thread of the runtime was free at that time, so every shard stalled at once. Values below about 1,000 say nothing, because the timer has a resolution of 1 ms. Not a running total. |
+| `sched_lag_max_us` | Longest delay **since the previous line**, in microseconds, beyond the monitoring task’s requested 1 ms sleep. Other workers may continue forwarding packets during that delay. The timer has 1 ms resolution. |
 
 Values for each direction. `<dir>` is `tun_to_vsock` (read from the TUN queue,
 written to the VSOCK stream) or `vsock_to_tun` (the reverse). In the enclave,
@@ -313,7 +313,9 @@ holds for each shard is small:
 The kernel drops packets when a TUN queue is full. `tun_tx_dropped` counts
 these drops, together with drops for other causes.
 
-With `--stats-interval-ms`, the counters cost two clock reads for each packet.
+With packet counters enabled, each forwarded packet costs two clock reads to time the
+whole write, plus two each time the runtime polls a write future for that packet.
+A write that completes on its first poll costs four clock reads in total.
 
 ## Link test (experimental)
 
