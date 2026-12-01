@@ -101,6 +101,8 @@ vsocktun enclave \
   drive all shard tasks in the process
 - `-v, --verbose`: raise log level from `info` to `debug`
 - `-vv`: raise log level to `trace` and include per-packet forwarding summaries
+- `--stats-interval-ms <N>` (both commands): log the packet counters every `N` ms as one `VSOCKTUN_STATS_V1` line at the `info` level. `0`, the default, means never.
+- `--vsock-buffer-bytes <N>` (both commands): raise the receive buffer of each shard stream to `N` bytes. When unset it uses the kernel default of 256 KiB.Each side sets its own buffer, so pass the option to both commands. An `N` below 262144 or above 4294967295 is rejected.
 
 Parent-only:
 - `--tun-address`: parent-side IPv4 address and prefix for the tunnel interface
@@ -214,6 +216,106 @@ nix build --builders '' --no-link \
 
 The checks inspect both archives, check representative ELF binaries, and
 verify the launcher contains the generated EIF. They don't boot an enclave.
+
+## Packet counters
+
+With `--stats-interval-ms <N>`, each side logs one line every `N` ms at the
+`info` level. After the prefix of the log format, the line holds the marker
+`VSOCKTUN_STATS_V1` and then `key=value` pairs:
+
+```
+ INFO VSOCKTUN_STATS_V1 role=enclave t_ms=1700000000000 shards=2 sessions=1 ... tun_to_vsock_packets=3 ...
+```
+
+A collector must search for the marker inside the line and must not expect it
+at the start. With colours on, the log prefix also holds escape codes.
+
+Without the option the forwarding loops do not count packets: they read no
+clock and update no counter.
+
+With the option each side also logs one line at its start with the queue
+settings of its TUN device: the queue length in packets (`tx_queue_len`), the
+number of queues (`tx_queues`) and the queueing discipline that the kernel
+gives a new device (`default_qdisc`). A value that cannot be read, for example
+in a network namespace without its own `/sys`, appears as `unknown`.
+
+With the option each side also logs a line with the marker `VSOCKTUN_STALL_V1`
+for a packet whose time reached 20 ms, for at most 16 packets between two stats
+lines:
+
+```
+ INFO VSOCKTUN_STALL_V1 role=parent t_ms=1700000000123 dir=tun_to_vsock shard=7 write_us=31250 write_call_us=40 writes=2 bytes=65222
+```
+
+`t_ms` is the wall clock at the end of the write. Stalls of several shards, or of
+both sides, at the same `t_ms` point to one cause for all of them. `write_us`
+and `write_call_us` have the meaning of the counters with these names.
+
+All values are running totals since the process started, unless the table says
+otherwise. They continue when the tunnel reconnects. To get a rate, subtract
+the values of two lines and divide by the difference of their `t_ms`.
+
+Values for the process:
+
+| Key | Meaning |
+| --- | --- |
+| `role` | `parent` or `enclave`: the side that wrote the line. |
+| `t_ms` | Wall clock of that side when it wrote the line, in milliseconds since the Unix epoch. |
+| `shards` | Number of shards. Constant. |
+| `sessions` | Sessions established. 1 in a healthy run; each reconnect adds 1. |
+| `session_errors` | Sessions that ended with an error. |
+| `connect_failures` | Attempts to connect (enclave) or accept (parent) a session that produced none. |
+| `cpu_user_ms`, `cpu_system_ms` | CPU time of the `vsocktun` process in user mode and in the kernel, from `/proc/self/stat`. Absent where that file does not exist. |
+| `tun_tx_dropped` | Transmit drops of the TUN interface since it was created, from `/proc/net/dev`: packets that the kernel dropped on the way to `vsocktun`. Linux counts several causes in this one number. A full queue of the device, which means that `vsocktun` did not read fast enough, is one of them. The others are a queue with no reader attached, a filter that rejects the packet, and a failed allocation. Left out when `/proc/net/dev` cannot be read. |
+| `tun_rx_dropped` | Packets that `vsocktun` wrote to the TUN device and that the kernel dropped, since the device was created. |
+| `sched_lag_max_us` | Longest delay **since the previous line**, in microseconds, beyond the monitoring task’s requested 1 ms sleep. Other workers may continue forwarding packets during that delay. The timer has 1 ms resolution. |
+
+Values for each direction. `<dir>` is `tun_to_vsock` (read from the TUN queue,
+written to the VSOCK stream) or `vsock_to_tun` (the reverse). In the enclave,
+`tun_to_vsock` is traffic that leaves the enclave. On the parent it is traffic
+that goes into the enclave. Each value is the sum over all shards, unless the
+table says otherwise.
+
+| Key | Meaning |
+| --- | --- |
+| `<dir>_packets` | Packets forwarded. A packet counts when the destination has accepted its last byte. With raw TUN frames, one packet can carry several TCP segments. |
+| `<dir>_bytes` | Bytes of those packets as read from the source, without the 4-byte length that `vsocktun` adds on the VSOCK stream. |
+| `<dir>_reads` | Reads from the source that returned bytes. `vsocktun` reads from the VSOCK stream into a buffer, as much as the stream has. So one read can supply several small packets, and `vsock_to_tun_reads / vsock_to_tun_packets` can fall far below 1 under load. A large packet can need several reads. A packet from the TUN queue needs 1 read, so `tun_to_vsock_reads` is equal to `tun_to_vsock_packets`. |
+| `<dir>_writes` | Write calls that those packets needed. Equal to `<dir>_packets` when the destination takes each packet in one call. A higher value means that the destination took some packets in parts, because its buffer was almost full. |
+| `<dir>_write_us` | Time from the end of the read of a packet until the destination had accepted all of it, in microseconds, added up over the packets. It includes the write calls, the wait for the destination to accept data, and the wait of the task for a worker thread. It does not include the read, or the time the packet waited in a kernel queue before the read. |
+| `<dir>_large_packets` | Packets that carry more than one segment. See `<dir>_segments`. |
+| `<dir>_segments` | Segments that the packets carry: the number of packets that the same data needs on the wire. `vsocktun` computes it for each frame from the segment size in the virtio-net header and from the lengths in the IPv4 and TCP or UDP headers. Equal to `<dir>_packets` when the kernel batches nothing, and on a tunnel without raw TUN frames. |
+| `<dir>_max_packet_bytes` | Size of the largest packet since the process started. Maximum over the shards. Not a sum. |
+| `<dir>_write_max_us` | Longest time of one packet, measured like `<dir>_write_us`, **since the previous line**. Maximum over the shards. Not a running total. |
+| `<dir>_input_ready` | Packets whose read was ready the first time `vsocktun` polled it: data of the packet was already waiting. For `vsock_to_tun` a packet counts when bytes of it were already in the receive buffer of `vsocktun` at the moment the previous packet was done. If the buffer was empty, the first read for the packet decides. Divide by `<dir>_packets` for the share of the forwarded packets. The share can be too low, because `vsocktun` learns of waiting data a moment late. A high share alone does not show a backlog or an overload: when 100 packets arrive together once a second, 99 of them are ready, and the tunnel is idle most of the time. Read it together with the packet rate and the write times. |
+| `<dir>_write_call_us` | The part of `<dir>_write_us` that passed inside the write calls, in microseconds. The rest is waiting: for the destination to become writable, or for the runtime to run the task again. A write into the TUN queue is almost all call time, because the kernel does its work for the packet inside the call. A write into the VSOCK stream that waits for credit is mostly waiting. |
+| `<dir>_slow_1ms`, `<dir>_slow_5ms`, `<dir>_slow_20ms` | Packets whose time, measured like `<dir>_write_us`, reached 1 ms, 5 ms and 20 ms. A packet that reaches a limit also counts for the lower limits. |
+| `<dir>_packets_shard<i>` | `<dir>_packets` of shard `i` alone. |
+| `<dir>_write_us_shard<i>` | `<dir>_write_us` of shard `i` alone. |
+
+Useful ratios:
+
+- `<dir>_bytes / <dir>_packets`: mean packet size.
+- `<dir>_segments / <dir>_packets`: how many segments the kernel batches into one packet.
+- `<dir>_write_us / <dir>_packets`: mean time that `vsocktun` holds a packet.
+- `<dir>_writes - <dir>_packets`: number of partial writes.
+- `vsock_to_tun_reads / vsock_to_tun_packets`: reads from the VSOCK stream for each packet. Below 1 when one read supplies several packets.
+
+`vsocktun` does not drop packets, and it has no queue-length counters. What it
+holds for each shard is small:
+
+- From TUN to VSOCK: one packet.
+- From VSOCK to TUN: a receive buffer of 256 KiB, or of one frame of the largest
+  size when that is more. With the frame limit of a TUN device with offload
+  (about 64 KiB) each receiving shard allocates 256 KiB. The buffer holds the
+  bytes of one read from the stream, which can be several packets.
+
+The kernel drops packets when a TUN queue is full. `tun_tx_dropped` counts
+these drops, together with drops for other causes.
+
+With packet counters enabled, each forwarded packet costs two clock reads to time the
+whole write, plus two each time the runtime polls a write future for that packet.
+A write that completes on its first poll costs four clock reads in total.
 
 ## Debugging
 

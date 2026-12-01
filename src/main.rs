@@ -12,13 +12,15 @@
 //!   transport
 
 mod protocol;
+mod stats;
 mod tun;
 mod vsock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
-use protocol::{FrameReader, PendingFramedWrite, PendingSliceWrite};
+use protocol::{FRAME_HEADER_BYTES, FrameReader, PendingSliceWrite};
 use route_manager::{Route, RouteManager};
+use stats::{ForwardedPacket, ShardStats, TunnelStats};
 use std::fmt::Arguments;
 use std::fs;
 use std::future::Future;
@@ -26,11 +28,12 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Builder;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Duration, sleep, timeout};
-use tokio_vsock::{OwnedReadHalf, OwnedWriteHalf, VsockStream};
+use tokio::time::{Duration, Instant, sleep, timeout};
+use tokio_vsock::VsockStream;
 use tracing::Level;
 use tun::{Ipv4Cidr, TunDevice};
 use tun_rs::AsyncDevice;
@@ -96,6 +99,101 @@ struct ParentArgs {
     common: ParentCommonArgs,
     #[arg(long, default_value_t = 5)]
     session_timeout_secs: u64,
+    #[command(flatten)]
+    stats: StatsArgs,
+    #[command(flatten)]
+    vsock: VsockArgs,
+}
+
+/// Size in bytes that the kernel gives the receive buffer of a new VSOCK stream
+/// (`VSOCK_DEFAULT_BUFFER_SIZE` in `net/vmw_vsock/af_vsock.c`).
+///
+/// `--vsock-buffer-bytes` accepts no smaller value, and `vsocktun` relies on that to never
+/// shrink a buffer: it does not read the size of a buffer before it sets it. On a kernel with
+/// a larger default, a value between this constant and that default would shrink the buffer.
+const VSOCK_DEFAULT_BUFFER_BYTES: u64 = 256 * 1024;
+
+/// Largest receive buffer that the VSOCK driver accepts (`VIRTIO_VSOCK_MAX_BUF_SIZE` in
+/// `include/linux/virtio_vsock.h`). The driver sets a larger request to this size without an
+/// error, so `--vsock-buffer-bytes` accepts no larger value.
+const VSOCK_MAX_BUFFER_BYTES: u64 = 0xFFFF_FFFF;
+
+/// Settings of the VSOCK streams. Each side of the tunnel sets its own.
+#[derive(Args, Debug, Clone, Default)]
+struct VsockArgs {
+    /// Raise the receive buffer of each shard stream to this many bytes (unset = the kernel
+    /// default, 256 KiB). The peer can have this many bytes on the way before it must wait.
+    /// A value below the kernel default is rejected: the option can only raise the buffer.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(VSOCK_DEFAULT_BUFFER_BYTES..=VSOCK_MAX_BUFFER_BYTES))]
+    vsock_buffer_bytes: Option<u64>,
+}
+
+impl VsockArgs {
+    /// Applies the settings to the shard streams of a new session.
+    ///
+    /// An error is a configuration error: the same settings fail on every session. The caller
+    /// must end the process and not retry.
+    fn apply(&self, role: &'static str, session: &SessionSockets) -> Result<()> {
+        if let Some(bytes) = self.vsock_buffer_bytes {
+            vsock::raise_receive_buffers(&session.shards, bytes)?;
+            tracing::info!(
+                bytes,
+                "vsocktun({role}): set the VSOCK receive buffer of each shard"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// How this process reports its packet counters. See [`stats`].
+#[derive(Args, Debug, Clone, Default)]
+struct StatsArgs {
+    /// Log the packet counters at this interval in milliseconds (0 = never)
+    #[arg(long, default_value_t = 0)]
+    stats_interval_ms: u64,
+}
+
+/// Stops the stats reports and the measurement of the scheduler lag when dropped, so that
+/// they end with the tunnel.
+struct StatsReporter(Vec<tokio::task::JoinHandle<()>>);
+
+impl StatsReporter {
+    /// Starts the reports of `stats` if `args` ask for them, and then also logs the queue
+    /// settings of the TUN device `tun_name` once.
+    fn start(
+        stats: &'static TunnelStats,
+        role: &'static str,
+        tun_name: &str,
+        args: StatsArgs,
+    ) -> Self {
+        if args.stats_interval_ms == 0 {
+            return Self(Vec::new());
+        }
+        stats::log_tun_settings(role, tun_name);
+        let interval = Duration::from_millis(args.stats_interval_ms);
+        Self(vec![
+            tokio::spawn(stats::report(stats, role, tun_name.to_owned(), interval)),
+            tokio::spawn(stats::measure_scheduler_lag()),
+        ])
+    }
+}
+
+impl Drop for StatsReporter {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// Creates the counters of a tunnel with `queues` shards. The forwarding loops
+/// count packets only if `args` ask for reports.
+///
+/// Leaks the counters. They must live as long as the process, and a plain
+/// reference keeps [`ShardLogContext`] `Copy`.
+fn new_tunnel_stats(queues: usize, args: &StatsArgs) -> &'static TunnelStats {
+    let packet_counters = args.stats_interval_ms > 0;
+    Box::leak(Box::new(TunnelStats::new(queues, packet_counters)))
 }
 
 /// Enclave-side bootstrap parameters.
@@ -115,6 +213,10 @@ struct EnclaveArgs {
     parent_cid: u32,
     #[arg(long, default_value_t = 1_000)]
     reconnect_delay_ms: u64,
+    #[command(flatten)]
+    stats: StatsArgs,
+    #[command(flatten)]
+    vsock: VsockArgs,
 }
 
 struct WorkerOutcome<ReturnedQueue> {
@@ -170,18 +272,13 @@ impl<ReturnedQueue> Drop for QueueReturnGuard<ReturnedQueue> {
     }
 }
 
-/// Identifies which half of a shard finished first so the other half can be
-/// cancelled and drained cleanly.
-enum DirectionTask {
-    SocketToTun,
-    TunToSocket,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ShardLogContext {
     role: &'static str,
     session_id: u64,
     shard: usize,
+    /// The counters of the shard, or `None` when packets are not counted.
+    stats: Option<&'static ShardStats>,
 }
 
 impl ShardLogContext {
@@ -286,6 +383,8 @@ where
         tun_name = %common.tun_name,
         "vsocktun(parent): listening for tunnel sessions"
     );
+    let stats = new_tunnel_stats(tun.queue_count(), &args.stats);
+    let _stats_reporter = StatsReporter::start(stats, "parent", &common.tun_name, args.stats);
 
     tokio::pin!(shutdown);
     loop {
@@ -299,15 +398,21 @@ where
                     shards = session.shards.len(),
                     "vsocktun(parent): established session"
                 );
+                // No retry: see `VsockArgs::apply`.
+                args.vsock
+                    .apply("parent", &session)
+                    .context("cannot apply the VSOCK settings; stopping the tunnel")?;
                 let session_result = tokio::select! {
                     _ = shutdown.as_mut() => return Ok(()),
-                    result = run_session("parent", &tun, session) => result,
+                    result = run_session("parent", &tun, session, stats) => result,
                 };
                 if let Err(err) = session_result {
+                    stats.record_session_error();
                     tracing::error!(error = %err, "vsocktun(parent): session ended with error");
                 }
             }
             Err(err) => {
+                stats.record_connect_failure();
                 tracing::error!(error = %err, "vsocktun(parent): failed to accept session");
             }
         }
@@ -401,6 +506,8 @@ where
     );
 
     let raw_tun_frames = tun.uses_vnet_hdr();
+    let stats = new_tunnel_stats(tun.queue_count(), &args.stats);
+    let _stats_reporter = StatsReporter::start(stats, "enclave", &args.tun_name, args.stats);
     loop {
         match tokio::select! {
             _ = shutdown.as_mut() => return Ok(()),
@@ -412,15 +519,21 @@ where
                     shards = session.shards.len(),
                     "vsocktun(enclave): established session"
                 );
+                // No retry: see `VsockArgs::apply`.
+                args.vsock
+                    .apply("enclave", &session)
+                    .context("cannot apply the VSOCK settings; stopping the tunnel")?;
                 let session_result = tokio::select! {
                     _ = shutdown.as_mut() => return Ok(()),
-                    result = run_session("enclave", &tun, session) => result,
+                    result = run_session("enclave", &tun, session, stats) => result,
                 };
                 if let Err(err) = session_result {
+                    stats.record_session_error();
                     tracing::error!(error = %err, "vsocktun(enclave): session ended with error");
                 }
             }
             Err(err) => {
+                stats.record_connect_failure();
                 tracing::error!(error = %err, "vsocktun(enclave): failed to connect session");
             }
         }
@@ -439,7 +552,12 @@ where
 ///
 /// A session supervisor fans out one worker per shard, waits for the first
 /// failure, and then broadcasts cancellation so no shard outlives the session.
-async fn run_session(role: &'static str, tun: &TunDevice, session: SessionSockets) -> Result<()> {
+async fn run_session(
+    role: &'static str,
+    tun: &TunDevice,
+    session: SessionSockets,
+    stats: &'static TunnelStats,
+) -> Result<()> {
     let session_id = session.session_id;
     let max_tun_frame_bytes = tun.max_frame_bytes();
     let mut tun_queues = tun
@@ -462,11 +580,13 @@ async fn run_session(role: &'static str, tun: &TunDevice, session: SessionSocket
         "vsocktun: starting session"
     );
 
+    stats.record_session();
     let work_items = tun_queues.drain(..).zip(session.shards).collect::<Vec<_>>();
     let SupervisedWorkersOutcome {
         returned_queues,
         result,
-    } = supervise_tun_session_workers(role, session_id, work_items, max_tun_frame_bytes).await;
+    } = supervise_tun_session_workers(role, session_id, work_items, max_tun_frame_bytes, stats)
+        .await;
 
     let restored_queues = returned_queues
         .into_iter()
@@ -489,6 +609,7 @@ async fn supervise_tun_session_workers(
     session_id: u64,
     work_items: Vec<(AsyncDevice, VsockStream)>,
     max_tun_frame_bytes: usize,
+    stats: &'static TunnelStats,
 ) -> SupervisedWorkersOutcome<AsyncDevice> {
     let (cancel_tx, _) = watch::channel(false);
     let (return_tx, mut return_rx) = mpsc::unbounded_channel();
@@ -505,6 +626,7 @@ async fn supervise_tun_session_workers(
             role,
             session_id,
             shard,
+            stats: stats.shard(shard),
         };
         tasks.spawn(async move {
             let mut queue_guard = QueueReturnGuard::new(shard, tun_queue, return_tx);
@@ -575,10 +697,17 @@ async fn supervise_tun_session_workers(
 /// Each shard is one independently scheduled lane in the tunnel. It combines a
 /// single TUN queue with a single VSOCK stream and treats both directions as a
 /// unit for lifecycle and error handling.
+///
+/// Both directions run in this one task, so they borrow the two halves of the
+/// socket and need no lock between them. The task ends when the session is
+/// cancelled or when one direction fails. It then drops the direction that is
+/// still running, wherever that one is. A frame that is cut off in this way does
+/// no harm: the session discards the stream, and a write to the TUN queue is
+/// one whole packet or nothing.
 async fn pump_shard(
     shard_log: ShardLogContext,
     tun_queue: &AsyncDevice,
-    socket: VsockStream,
+    mut socket: VsockStream,
     max_tun_frame_bytes: usize,
     mut session_cancelled: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -588,65 +717,31 @@ async fn pump_shard(
 
     shard_log.debug(format_args!("starting"));
 
-    let (socket_reader, socket_writer) = socket.into_split();
-    let (local_cancel_tx, _) = watch::channel(false);
+    let (socket_reader, socket_writer) = socket.split();
+    let socket_to_tun =
+        forward_socket_to_tun(shard_log, socket_reader, tun_queue, max_tun_frame_bytes);
+    let tun_to_socket =
+        forward_tun_to_socket(shard_log, tun_queue, socket_writer, max_tun_frame_bytes);
+    tokio::pin!(socket_to_tun);
+    tokio::pin!(tun_to_socket);
 
-    {
-        let socket_to_tun = forward_socket_to_tun(
-            shard_log,
-            socket_reader,
-            tun_queue,
-            max_tun_frame_bytes,
-            local_cancel_tx.subscribe(),
-        );
-        let tun_to_socket = forward_tun_to_socket(
-            shard_log,
-            tun_queue,
-            socket_writer,
-            max_tun_frame_bytes,
-            local_cancel_tx.subscribe(),
-        );
-        tokio::pin!(socket_to_tun);
-        tokio::pin!(tun_to_socket);
-
-        let first = tokio::select! {
+    loop {
+        tokio::select! {
             changed = session_cancelled.changed() => {
-                match changed {
-                    Ok(()) if *session_cancelled.borrow() => {
-                        shard_log.debug(format_args!("received session cancellation"));
-                        let _ = local_cancel_tx.send(true);
-                        let _ = (&mut socket_to_tun).await;
-                        let _ = (&mut tun_to_socket).await;
-                        None
-                    }
-                    Ok(()) | Err(_) => {
-                        let _ = local_cancel_tx.send(true);
-                        let _ = (&mut socket_to_tun).await;
-                        let _ = (&mut tun_to_socket).await;
-                        None
-                    }
+                // A closed channel means that the session is gone.
+                if changed.is_err() || *session_cancelled.borrow() {
+                    shard_log.debug(format_args!("received session cancellation"));
+                    return Ok(());
                 }
             }
-            result = &mut socket_to_tun => Some((DirectionTask::SocketToTun, result)),
-            result = &mut tun_to_socket => Some((DirectionTask::TunToSocket, result)),
-        };
-
-        if let Some(first) = first {
-            let _ = local_cancel_tx.send(true);
-            let second = match first.0 {
-                DirectionTask::SocketToTun => (&mut tun_to_socket).await,
-                DirectionTask::TunToSocket => (&mut socket_to_tun).await,
-            };
-
-            shard_log.debug(format_args!("stopping"));
-
-            match (first.1, second) {
-                (Err(err), _) => Err(err),
-                (Ok(()), Err(err)) => Err(err),
-                (Ok(()), Ok(())) => Ok(()),
+            result = &mut socket_to_tun => {
+                shard_log.debug(format_args!("stopping"));
+                return result;
             }
-        } else {
-            Ok(())
+            result = &mut tun_to_socket => {
+                shard_log.debug(format_args!("stopping"));
+                return result;
+            }
         }
     }
 }
@@ -657,61 +752,70 @@ async fn pump_shard(
 /// This direction is intentionally agnostic to the inner TCP or gRPC protocol.
 /// When the local TUN uses virtio-net headers, the framed payload is a raw TUN
 /// frame; otherwise it is a plain L3 packet.
+///
+/// Runs until an error occurs. [`pump_shard`] stops it by dropping it.
 async fn forward_socket_to_tun(
     shard_log: ShardLogContext,
-    mut socket_reader: OwnedReadHalf,
+    mut socket_reader: impl AsyncRead + Unpin,
     tun_queue: &AsyncDevice,
     max_tun_frame_bytes: usize,
-    mut cancelled: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut frame_reader = FrameReader::new(max_tun_frame_bytes);
-    #[cfg(test)]
+    // The reader observes its reads only for the counters.
+    let mut frame_reader = FrameReader::new(max_tun_frame_bytes, shard_log.stats.is_some());
     let raw_tun_frames = tun_queue.tcp_gso();
 
     loop {
-        if *cancelled.borrow() {
-            return Ok(());
-        }
-
-        let packet = tokio::select! {
-            changed = cancelled.changed() => {
-                match changed {
-                    Ok(()) if *cancelled.borrow() => return Ok(()),
-                    Ok(()) => continue,
-                    Err(_) => return Ok(()),
-                }
-            }
-            result = frame_reader.read_frame_async(&mut socket_reader) => {
-                result.with_context(|| format!("failed to read framed packet on shard {}", shard_log.shard))?
-            }
-        };
+        let packet = frame_reader
+            .read_frame_async(&mut socket_reader)
+            .await
+            .with_context(|| {
+                format!("failed to read framed packet on shard {}", shard_log.shard)
+            })?;
 
         let Some(packet_len) = packet else {
             continue;
         };
+        let input_ready = frame_reader.take_first_read_ready();
+        let reads = frame_reader.take_reads();
 
         {
             let packet = frame_reader.current_payload();
             let mut pending_tun_write = PendingSliceWrite::new(packet);
+            // The clock is read only for the counters.
+            let write_started = shard_log.stats.map(|_| Instant::now());
+            let mut write_call_time = Duration::ZERO;
+            let mut writes = 0;
             loop {
-                if *cancelled.borrow() {
-                    return Ok(());
-                }
-
-                let finished = tokio::select! {
-                    changed = cancelled.changed() => {
-                        match changed {
-                            Ok(()) if *cancelled.borrow() => return Ok(()),
-                            Ok(()) => continue,
-                            Err(_) => return Ok(()),
-                        }
-                    }
-                    result = write_to_tun(&mut pending_tun_write, tun_queue) => {
-                        result.with_context(|| format!("failed to inject packet into TUN queue {}", shard_log.shard))?
-                    }
-                };
+                let (written, call_time) = stats::time_in_polls(
+                    shard_log.stats.is_some(),
+                    write_to_tun(&mut pending_tun_write, tun_queue),
+                )
+                .await;
+                let finished = written.with_context(|| {
+                    format!("failed to inject packet into TUN queue {}", shard_log.shard)
+                })?;
+                write_call_time += call_time;
+                writes += 1;
 
                 if finished {
+                    if let (Some(stats), Some(write_started)) = (shard_log.stats, write_started) {
+                        let forwarded = ForwardedPacket {
+                            bytes: packet_len,
+                            segments: stats::segments_in_frame(packet, raw_tun_frames),
+                            reads: Some(reads),
+                            writes,
+                            write_time: write_started.elapsed(),
+                            write_call_time,
+                            input_ready,
+                        };
+                        stats.vsock_to_tun.record_packet(forwarded);
+                        stats::log_stall(
+                            shard_log.role,
+                            "vsock_to_tun",
+                            shard_log.shard,
+                            &forwarded,
+                        );
+                    }
                     shard_log.trace(format_args!("forwarded {packet_len} bytes vsock->tun"));
                     #[cfg(test)]
                     test_support::record_test_vsock_to_tun(
@@ -731,62 +835,71 @@ async fn forward_socket_to_tun(
 /// The TUN device may surface raw virtio-net frames carrying offload metadata.
 /// This path preserves whatever packet representation the local kernel exposes
 /// rather than normalizing it back to one frame per inner segment.
+///
+/// Runs until an error occurs. [`pump_shard`] stops it by dropping it.
 async fn forward_tun_to_socket(
     shard_log: ShardLogContext,
     tun_queue: &AsyncDevice,
-    mut socket_writer: OwnedWriteHalf,
+    mut socket_writer: impl AsyncWrite + Unpin,
     max_tun_frame_bytes: usize,
-    mut cancelled: watch::Receiver<bool>,
 ) -> Result<()> {
-    #[cfg(test)]
     let raw_tun_frames = tun_queue.tcp_gso();
-    let mut tun_buf = vec![0_u8; max_tun_frame_bytes];
+    // The packet is read behind spare room for the frame header, so that header
+    // and packet go to the socket as one buffer with one write.
+    let mut frame_buf = vec![0_u8; FRAME_HEADER_BYTES + max_tun_frame_bytes];
 
     loop {
-        if *cancelled.borrow() {
-            return Ok(());
-        }
-
-        let packet_len = tokio::select! {
-            changed = cancelled.changed() => {
-                match changed {
-                    Ok(()) if *cancelled.borrow() => return Ok(()),
-                    Ok(()) => continue,
-                    Err(_) => return Ok(()),
-                }
-            }
-            result = tun_queue.recv(&mut tun_buf) => {
-                result.with_context(|| format!("failed to read packet from TUN queue {}", shard_log.shard))?
-            }
-        };
+        let (read, input_ready) = stats::ready_at_first_poll(
+            shard_log.stats.is_some(),
+            tun_queue.recv(&mut frame_buf[FRAME_HEADER_BYTES..]),
+        )
+        .await;
+        let packet_len = read
+            .with_context(|| format!("failed to read packet from TUN queue {}", shard_log.shard))?;
 
         if packet_len == 0 {
             bail!("TUN queue {} closed unexpectedly", shard_log.shard);
         }
 
-        let packet = &tun_buf[..packet_len];
-        let mut pending_socket_write = PendingFramedWrite::new(packet).with_context(|| {
+        let frame = &mut frame_buf[..FRAME_HEADER_BYTES + packet_len];
+        let mut pending_socket_write = PendingSliceWrite::framed(frame).with_context(|| {
             format!("failed to frame TUN payload from queue {}", shard_log.shard)
         })?;
+        let packet = &pending_socket_write.bytes()[FRAME_HEADER_BYTES..];
+        // The clock is read only for the counters.
+        let write_started = shard_log.stats.map(|_| Instant::now());
+        let mut write_call_time = Duration::ZERO;
+        let mut writes = 0;
         loop {
-            if *cancelled.borrow() {
-                return Ok(());
-            }
-
-            let finished = tokio::select! {
-                changed = cancelled.changed() => {
-                    match changed {
-                        Ok(()) if *cancelled.borrow() => return Ok(()),
-                        Ok(()) => continue,
-                        Err(_) => return Ok(()),
-                    }
-                }
-                result = pending_socket_write.write_to_async(&mut socket_writer) => {
-                    result.with_context(|| format!("failed to forward packet on VSOCK shard {}", shard_log.shard))?
-                }
-            };
+            let (written, call_time) = stats::time_in_polls(
+                shard_log.stats.is_some(),
+                pending_socket_write.write_to_async(&mut socket_writer),
+            )
+            .await;
+            let finished = written.with_context(|| {
+                format!(
+                    "failed to forward packet on VSOCK shard {}",
+                    shard_log.shard
+                )
+            })?;
+            write_call_time += call_time;
+            writes += 1;
 
             if finished {
+                if let (Some(stats), Some(write_started)) = (shard_log.stats, write_started) {
+                    let forwarded = ForwardedPacket {
+                        bytes: packet_len,
+                        segments: stats::segments_in_frame(packet, raw_tun_frames),
+                        // A read from a TUN queue returns one whole packet.
+                        reads: None,
+                        writes,
+                        write_time: write_started.elapsed(),
+                        write_call_time,
+                        input_ready,
+                    };
+                    stats.tun_to_vsock.record_packet(forwarded);
+                    stats::log_stall(shard_log.role, "tun_to_vsock", shard_log.shard, &forwarded);
+                }
                 shard_log.trace(format_args!("forwarded {packet_len} bytes tun->vsock"));
                 #[cfg(test)]
                 test_support::record_test_tun_to_vsock(
@@ -1277,7 +1390,10 @@ mod tests {
         use super::super::test_support::{
             reset_test_flow_counters, set_test_enclave_resolv_conf_target, test_flow_summary,
         };
-        use super::super::{EnclaveArgs, ParentArgs, ParentCommonArgs, run_enclave, run_parent};
+        use super::super::{
+            EnclaveArgs, ParentArgs, ParentCommonArgs, StatsArgs, VsockArgs, run_enclave,
+            run_parent,
+        };
         use anyhow::{Context, Result, anyhow, bail};
         use etherparse::{NetSlice, SlicedPacket, TransportSlice};
         use netns_rs::NetNs;
@@ -1379,6 +1495,8 @@ mod tests {
                     tokio_worker_threads: 1,
                 },
                 session_timeout_secs: 5,
+                stats: StatsArgs::default(),
+                vsock: VsockArgs::default(),
             }
         }
 
@@ -1391,6 +1509,8 @@ mod tests {
                 // the same host after entering the enclave network namespace.
                 parent_cid: 1,
                 reconnect_delay_ms: TEST_RETRY_DELAY.as_millis() as u64,
+                stats: StatsArgs::default(),
+                vsock: VsockArgs::default(),
             }
         }
 
@@ -1989,6 +2109,56 @@ mod tests {
 
         assert_eq!(cli.verbose, 2);
         assert!(matches!(cli.mode, Mode::Enclave(_)));
+    }
+
+    #[test]
+    fn stats_reports_are_off_unless_asked_for() {
+        let enclave = |extra: &[&str]| {
+            let mut args = vec![
+                "vsocktun",
+                "enclave",
+                "--tun-name",
+                "vsocktun",
+                "--vsock-port",
+                "2100",
+            ];
+            args.extend_from_slice(extra);
+            match Cli::try_parse_from(args).expect("CLI should parse").mode {
+                Mode::Enclave(args) => args.stats,
+                Mode::Parent(_) => panic!("parsed the enclave command as parent"),
+            }
+        };
+
+        assert_eq!(enclave(&[]).stats_interval_ms, 0);
+        assert_eq!(
+            enclave(&["--stats-interval-ms", "1000"]).stats_interval_ms,
+            1_000
+        );
+    }
+
+    #[test]
+    fn vsock_buffer_option_only_accepts_a_raise() {
+        let parse = |value: &str| {
+            Cli::try_parse_from([
+                "vsocktun",
+                "enclave",
+                "--tun-name",
+                "vsocktun",
+                "--vsock-port",
+                "2100",
+                "--vsock-buffer-bytes",
+                value,
+            ])
+        };
+
+        match parse("4194304").expect("CLI should parse").mode {
+            Mode::Enclave(args) => assert_eq!(args.vsock.vsock_buffer_bytes, Some(4_194_304)),
+            Mode::Parent(_) => panic!("parsed the enclave command as parent"),
+        }
+        assert!(parse("262144").is_ok());
+        // Below the kernel default: the buffer would shrink.
+        assert!(parse("262143").is_err());
+        assert!(parse("1").is_err());
     }
 
     #[test]
