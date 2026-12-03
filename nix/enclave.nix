@@ -83,7 +83,23 @@ let
           '';
         }
       );
-  kernelCmdline = bootstrapSource + "/kernel/cmdline/${arch}.cmdline";
+  # On x86_64 the CPU mitigations for the user-to-kernel and user-to-user attack vectors are switched off. The
+  # mitigations of the other attack vectors stay on.
+  #
+  # Why: the hypervisor of a Nitro enclave does not present the enclave with the actual CPU features of the hardware
+  # mitigations (no Automatic IBRS, no sign of the SRSO microcode fix). The kernel then uses the much slower software
+  # mitigations. Only the enclave application and its helper tools run in the enclave, so no untrusted code is on the
+  # user side of these two vectors.
+  #
+  # TODO: report the missing CPU features problem to Amazon. Switch the mitigations on when fixed.
+  kernelCmdline =
+    if arch == "x86_64" then
+      pkgs.runCommand "enclave-cmdline" { } ''
+        printf '%s %s' "$(cat ${bootstrapSource}/kernel/cmdline/${arch}.cmdline)" \
+          "mitigations=auto,no_user_kernel,no_user_user" > $out
+      ''
+    else
+      bootstrapSource + "/kernel/cmdline/${arch}.cmdline";
 in
 {
   inherit
