@@ -123,14 +123,24 @@ const VSOCK_DEFAULT_BUFFER_BYTES: u64 = 256 * 1024;
 /// error, so `--vsock-buffer-bytes` accepts no larger value.
 const VSOCK_MAX_BUFFER_BYTES: u64 = 0xFFFF_FFFF;
 
+/// Default receive window for each tunnel shard.
+const TUNNEL_DEFAULT_BUFFER_BYTES: u64 = 1024 * 1024;
+
 /// Settings of the VSOCK streams. Each side of the tunnel sets its own.
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone)]
 struct VsockArgs {
-    /// Raise the receive buffer of each shard stream to this many bytes (unset = the kernel
-    /// default, 256 KiB). The peer can have this many bytes on the way before it must wait.
-    /// A value below the kernel default is rejected: the option can only raise the buffer.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(VSOCK_DEFAULT_BUFFER_BYTES..=VSOCK_MAX_BUFFER_BYTES))]
-    vsock_buffer_bytes: Option<u64>,
+    /// Receive buffer in bytes for each shard stream (minimum 256 KiB, default 1 MiB).
+    /// If this buffer fills, the sender waits until the receiving kernel signals that there is more space.
+    #[arg(long, default_value_t = TUNNEL_DEFAULT_BUFFER_BYTES, value_parser = clap::value_parser!(u64).range(VSOCK_DEFAULT_BUFFER_BYTES..=VSOCK_MAX_BUFFER_BYTES))]
+    vsock_buffer_bytes: u64,
+}
+
+impl Default for VsockArgs {
+    fn default() -> Self {
+        Self {
+            vsock_buffer_bytes: TUNNEL_DEFAULT_BUFFER_BYTES,
+        }
+    }
 }
 
 impl VsockArgs {
@@ -139,13 +149,12 @@ impl VsockArgs {
     /// An error is a configuration error: the same settings fail on every session. The caller
     /// must end the process and not retry.
     fn apply(&self, role: &'static str, session: &SessionSockets) -> Result<()> {
-        if let Some(bytes) = self.vsock_buffer_bytes {
-            vsock::raise_receive_buffers(&session.shards, bytes)?;
-            tracing::info!(
-                bytes,
-                "vsocktun({role}): set the VSOCK receive buffer of each shard"
-            );
-        }
+        let bytes = self.vsock_buffer_bytes;
+        vsock::raise_receive_buffers(&session.shards, bytes)?;
+        tracing::info!(
+            bytes,
+            "vsocktun({role}): set the VSOCK receive buffer of each shard"
+        );
         Ok(())
     }
 }
@@ -2153,28 +2162,31 @@ mod tests {
     }
 
     #[test]
-    fn vsock_buffer_option_only_accepts_a_raise() {
-        let parse = |value: &str| {
-            Cli::try_parse_from([
+    fn vsock_buffer_defaults_to_one_mib_and_accepts_overrides() {
+        let parse = |extra: &[&str]| {
+            let args = [
                 "vsocktun",
                 "enclave",
                 "--tun-name",
-                "vsocktun",
+                "tun0",
                 "--vsock-port",
                 "2100",
-                "--vsock-buffer-bytes",
-                value,
-            ])
+            ];
+            Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).map(|cli| match cli
+                .mode
+            {
+                Mode::Enclave(args) => args.vsock.vsock_buffer_bytes,
+                _ => panic!("expected enclave command"),
+            })
         };
 
-        match parse("4194304").expect("CLI should parse").mode {
-            Mode::Enclave(args) => assert_eq!(args.vsock.vsock_buffer_bytes, Some(4_194_304)),
-            _ => panic!("did not parse the enclave command as enclave"),
-        }
-        assert!(parse("262144").is_ok());
-        // Below the kernel default: the buffer would shrink.
-        assert!(parse("262143").is_err());
-        assert!(parse("1").is_err());
+        assert_eq!(parse(&[]).unwrap(), 1_048_576);
+        assert_eq!(
+            parse(&["--vsock-buffer-bytes", "4194304"]).unwrap(),
+            4_194_304
+        );
+        assert_eq!(parse(&["--vsock-buffer-bytes", "262144"]).unwrap(), 262_144);
+        assert!(parse(&["--vsock-buffer-bytes", "262143"]).is_err());
     }
 
     #[test]

@@ -102,7 +102,7 @@ vsocktun enclave \
 - `-v, --verbose`: raise log level from `info` to `debug`
 - `-vv`: raise log level to `trace` and include per-packet forwarding summaries
 - `--stats-interval-ms <N>` (both commands): log the packet counters every `N` ms as one `VSOCKTUN_STATS_V1` line at the `info` level. `0`, the default, means never.
-- `--vsock-buffer-bytes <N>` (both commands): raise the receive buffer of each shard stream to `N` bytes. When unset it uses the kernel default of 256 KiB.Each side sets its own buffer, so pass the option to both commands. An `N` below 262144 or above 4294967295 is rejected.
+- `--vsock-buffer-bytes <N>` sets the receive buffer of each shard stream. Both commands default to 1 MiB (1048576 bytes) and accept 262144 through 4294967295 bytes. Each side sets its own buffer, so pass the option to both commands to override both ends.
 
 Parent-only:
 - `--tun-address`: parent-side IPv4 address and prefix for the tunnel interface
