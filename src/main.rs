@@ -123,19 +123,22 @@ const VSOCK_DEFAULT_BUFFER_BYTES: u64 = 256 * 1024;
 /// error, so `--vsock-buffer-bytes` accepts no larger value.
 const VSOCK_MAX_BUFFER_BYTES: u64 = 0xFFFF_FFFF;
 
+/// Default receive window for each tunnel shard.
+const TUNNEL_DEFAULT_BUFFER_BYTES: u64 = 1024 * 1024;
+
 /// Settings of the VSOCK streams. Each side of the tunnel sets its own.
 #[derive(Args, Debug, Clone)]
 struct VsockArgs {
-    /// Receive buffer in bytes for each shard stream (default 1 MiB). The peer can have
-    /// this many bytes on the way before it must wait.
-    #[arg(long, default_value_t = VsockArgs::default().vsock_buffer_bytes, value_parser = clap::value_parser!(u64).range(VSOCK_DEFAULT_BUFFER_BYTES..=VSOCK_MAX_BUFFER_BYTES))]
+    /// Receive buffer in bytes for each shard stream (minimum 256 KiB, default 1 MiB).
+    /// If this buffer fills, the sender waits until the receiving kernel signals that there is more space.
+    #[arg(long, default_value_t = TUNNEL_DEFAULT_BUFFER_BYTES, value_parser = clap::value_parser!(u64).range(VSOCK_DEFAULT_BUFFER_BYTES..=VSOCK_MAX_BUFFER_BYTES))]
     vsock_buffer_bytes: u64,
 }
 
 impl Default for VsockArgs {
     fn default() -> Self {
         Self {
-            vsock_buffer_bytes: 1024 * 1024,
+            vsock_buffer_bytes: TUNNEL_DEFAULT_BUFFER_BYTES,
         }
     }
 }
