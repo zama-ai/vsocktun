@@ -42,6 +42,14 @@ let
         SYSTEM_TRUSTED_KEYS = freeform "";
         SYSTEM_REVOCATION_LIST = no;
         DEBUG_INFO_NONE = yes;
+        # kms-server reads CPU pressure from /proc/pressure and the scheduler run and
+        # wait time from /proc/schedstat. AWS's microVM config has both off.
+        PSI = yes;
+        SCHEDSTATS = yes;
+        # /proc/config.gz shows the options of the running kernel, so the boot log
+        # of the enclave can show them.
+        IKCONFIG = yes;
+        IKCONFIG_PROC = yes;
       };
     }).configfile;
   kernel =
