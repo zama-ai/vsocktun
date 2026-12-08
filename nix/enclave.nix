@@ -16,7 +16,28 @@ let
     buildPhase = "$CC -Wall -Wextra -Werror -O2 -o init init.c";
     installPhase = ''install -Dm755 init "$out/bin/init"'';
   };
-  kernelBase = pkgs.linuxKernel.kernels.linux_6_18;
+  # Oldest 6.18 release with the fix for CVE-2026-143532 (TCP port hijack through
+  # the bind shortcut). When the nixpkgs input has an older 6.18 kernel, the
+  # enclave is built from this release instead. A newer nixpkgs kernel is used as is.
+  kernelFloor = {
+    version = "6.18.67";
+    hash = "sha256-UQGuy5GYyBU/aRW19RhjM7jl8Bt/Ga5GXznBTcOgpUw=";
+  };
+  kernelNixpkgs = pkgs.linuxKernel.kernels.linux_6_18;
+  kernelBase =
+    if lib.versionAtLeast kernelNixpkgs.version kernelFloor.version then
+      kernelNixpkgs
+    else
+      kernelNixpkgs.override {
+        argsOverride = {
+          inherit (kernelFloor) version;
+          modDirVersion = lib.versions.pad 3 kernelFloor.version;
+          src = pkgs.fetchurl {
+            url = "mirror://kernel/linux/kernel/v6.x/linux-${kernelFloor.version}.tar.xz";
+            inherit (kernelFloor) hash;
+          };
+        };
+      };
   kernelConfig =
     (kernelBase.override {
       # alldefconfig accepts a full baseline through KCONFIG_ALLCONFIG and fills

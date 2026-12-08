@@ -178,6 +178,16 @@ A service repository supplies its application image, entrypoint, and EIF; this
 flake supplies the kernel, bootstrap, EIF tooling, nitro-cli, vsocktun, and the
 image templates.
 
+For vsocktun 0.2.5, build the enclave with Linux 6.18.67 or newer in the 6.18
+series to include the fix for
+[CVE-2026-143532](https://www.openwall.com/lists/oss-security/2026/12/07/3).
+The enclave kernel comes from the effective `nixpkgs` input. If that input has
+an older 6.18 kernel, the flake builds Linux 6.18.67 from kernel.org instead, so
+a service flake that makes vsocktun follow its own `nixpkgs` input also gets the
+fix.
+Rebuilding with the updated kernel changes PCR1. Update any policies that pin
+PCR1 before rolling out the new EIF.
+
 ### Build both Linux image architectures locally
 
 On x86_64 Linux, build x86_64 images natively and cross-build aarch64 images.
