@@ -135,20 +135,31 @@ Enclave-only:
 
 ## Development
 
-The repository includes a Nix flake with a self-contained development shell:
+The Nix flake pins nixpkgs 26.11 and provides a development shell on x86_64
+Linux, aarch64 Linux, and Apple Silicon macOS. Run `nix develop` to enter it,
+or run `direnv allow` once from the repository root if you have direnv hooked
+into your shell.
+
+The shell includes the pinned Rust toolchain with `rustfmt`, `clippy`,
+`rust-analyzer`, and Rust sources; a C compiler and `pkg-config`;
+`cargo nextest`, `cargo audit`, and `cargo deny`; plus `nixfmt`, `nixd`,
+`bash-language-server`, ShellCheck, and `jq`. On Linux it also includes
+`iproute2`, `util-linux`, and `strace` for network tests and debugging, and
+`skopeo`, `umoci`, and `cpio` for inspecting enclave image artifacts.
+
+Run the Rust checks on Linux:
 
 ```sh
 nix develop
-cargo test
-cargo clippy --all-targets
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets
+cargo nextest run --locked
 ```
 
-The shell provides the pinned Rust toolchain, `rustfmt`, `clippy`,
-`rust-analyzer`, the C linker, `iproute2`, and `strace`. `nix build`
-builds the release binary with the same toolchain.
-
-The end-to-end tests are marked `#[ignore]` because they need root,
-`/dev/net/tun`, VSOCK loopback support, and `iproute2`.
+On macOS, use the shell for editing and formatting, and use a Linux VM for
+native builds and tests. On Linux, `nix build` builds the release binary with
+the same toolchain. The end-to-end tests are marked `#[ignore]` because they
+need root, `/dev/net/tun`, VSOCK loopback support, and `iproute2`.
 
 ## Enclave image builders
 
