@@ -218,12 +218,10 @@ diff --git a/net/vmw_vsock/virtio_transport.c b/net/vmw_vsock/virtio_transport.c
  				goto out;
  			}
  
-@@ -687,8 +654,6 @@
+@@ -687,6 +654,4 @@
  	vsock->rx_buf_max_nr = 0;
  	mutex_unlock(&vsock->rx_lock);
  
 -	atomic_set(&vsock->queued_replies, 0);
 -
  	ret = virtio_find_vqs(vdev, VSOCK_VQ_MAX, vsock->vqs, vqs_info, NULL);
- 	if (ret < 0)
- 		return ret;
