@@ -2,7 +2,7 @@
   description = "Multi-queue TUN to VSOCK relay for AWS Nitro enclaves";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -16,11 +16,13 @@
       rust-overlay,
     }:
     let
-      systems = [
+      linuxSystems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
+      devSystems = linuxSystems ++ [ "aarch64-darwin" ];
+      forLinuxSystems = nixpkgs.lib.genAttrs linuxSystems;
+      forDevSystems = nixpkgs.lib.genAttrs devSystems;
       crossTargets = {
         x86_64-linux = "aarch64-linux";
         aarch64-linux = "x86_64-linux";
@@ -31,6 +33,8 @@
           inherit system;
           overlays = [ rust-overlay.overlays.default ];
         };
+      pkgsBySystem = forDevSystems importPkgs;
+      rustToolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       makeRustPlatform =
         pkgs: toolchain:
         pkgs.makeRustPlatform {
@@ -45,7 +49,7 @@
           emulated = !native && hostPlatform.emulatorAvailable pkgs.buildPackages;
           # Keep in step with the consumer's toolchain so that both builds share
           # one rustc derivation.
-          nativeToolchain = pkgs.buildPackages.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          nativeToolchain = rustToolchain pkgs.buildPackages;
           toolchain =
             if native then
               nativeToolchain
@@ -91,7 +95,6 @@
         {
           inherit
             pkgs
-            toolchain
             vsocktun
             enclaveParts
             parentTools
@@ -99,8 +102,8 @@
             eifBuild
             ;
         };
-      environments = forAllSystems (system: makeEnvironment (importPkgs system));
-      crossEnvironments = forAllSystems (
+      environments = forLinuxSystems (system: makeEnvironment pkgsBySystem.${system});
+      crossEnvironments = forLinuxSystems (
         system:
         let
           inherit (environments.${system}.pkgs) pkgsCross;
@@ -112,7 +115,7 @@
             pkgsCross.gnu64
         )
       );
-      darwinPkgs = importPkgs "aarch64-darwin";
+      darwinPkgs = pkgsBySystem.aarch64-darwin;
       enclaveBuilders =
         env:
         let
@@ -156,12 +159,12 @@
         };
     in
     {
-      lib = forAllSystems (system: {
+      lib = forLinuxSystems (system: {
         enclave = enclaveBuilders environments.${system};
         cross.${crossTargets.${system}}.enclave = enclaveBuilders crossEnvironments.${system};
       });
       packages =
-        forAllSystems (
+        forLinuxSystems (
           system:
           let
             env = environments.${system};
@@ -195,7 +198,7 @@
           };
         };
       checks =
-        forAllSystems (system: {
+        forLinuxSystems (system: {
           default = self.packages.${system}.default;
           enclave-eif-build = self.packages.${system}.enclave-eif-build;
           enclave-images = checkEnclaveImages environments.${system};
@@ -206,33 +209,46 @@
             inherit (self.packages.aarch64-darwin) vsocktun-x86_64 vsocktun-aarch64-static;
           };
         };
-      devShells = forAllSystems (
+      devShells = forDevSystems (
         system:
         let
-          pkgs = environments.${system}.pkgs;
+          pkgs = pkgsBySystem.${system};
         in
         {
           default = pkgs.mkShell {
-            packages = [
-              (environments.${system}.toolchain.override {
-                extensions = [
-                  "rustfmt"
-                  "clippy"
-                  "rust-analyzer"
-                ];
-              })
-              pkgs.stdenv.cc
-              pkgs.iproute2
-              pkgs.util-linux
-              pkgs.strace
-            ];
-            shellHook = ''
-              echo "vsocktun dev shell: $(rustc --version)"
-              echo "The end-to-end tests are #[ignore]d; they need root, /dev/net/tun, VSOCK loopback, and iproute2."
-            '';
+            packages =
+              with pkgs;
+              [
+                ((rustToolchain pkgs).override {
+                  extensions = [
+                    "clippy"
+                    "rust-analyzer"
+                    "rust-src"
+                    "rustfmt"
+                  ];
+                })
+                bash-language-server
+                cargo-audit
+                cargo-deny
+                cargo-nextest
+                jq
+                nixd
+                nixfmt
+                pkg-config
+                shellcheck
+                stdenv.cc
+              ]
+              ++ lib.optionals stdenv.hostPlatform.isLinux [
+                cpio
+                iproute2
+                skopeo
+                strace
+                umoci
+                util-linux
+              ];
           };
         }
       );
-      formatter = forAllSystems (system: environments.${system}.pkgs.nixfmt);
+      formatter = forDevSystems (system: pkgsBySystem.${system}.nixfmt);
     };
 }
