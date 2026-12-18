@@ -16,12 +16,14 @@ let
     buildPhase = "$CC -Wall -Wextra -Werror -O2 -o init init.c";
     installPhase = ''install -Dm755 init "$out/bin/init"'';
   };
-  # Oldest 6.18 release with the fix for CVE-2026-143532 (TCP port hijack through
-  # the bind shortcut). When the nixpkgs input has an older 6.18 kernel, the
-  # enclave is built from this release instead. A newer nixpkgs kernel is used as is.
+  # Oldest 6.18 release with the fixes for CVE-2026-143532 (TCP port hijack through
+  # the bind shortcut, fixed in 6.18.67) and CVE-2026-145930 ("DirtyWrap", kTLS
+  # page-cache write, fixed in 6.18.68). When the nixpkgs input has an older 6.18
+  # kernel, the enclave is built from this release instead. A newer nixpkgs kernel
+  # is used as is.
   kernelFloor = {
-    version = "6.18.67";
-    hash = "sha256-UQGuy5GYyBU/aRW19RhjM7jl8Bt/Ga5GXznBTcOgpUw=";
+    version = "6.18.68";
+    hash = "sha256-nX9wSFLeZNMks1g948Y5diiV37SgDveIpxCaxlkeNAs=";
   };
   kernelNixpkgs = pkgs.linuxKernel.kernels.linux_6_18;
   kernelBase =
